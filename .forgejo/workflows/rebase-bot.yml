@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: rebase-bot
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  rebase:
+    runs-on: self-hosted
+    env:
+      FORGEJO_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: replay patch series onto upstream zapfast HEAD
+        id: replay
+        run: |
+          set -eu
+          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}')
+          git clone --quiet https://github.com/crmne/zapfast.git "$RUNNER_TEMP/zapfast"
+          head=$(git -C "$RUNNER_TEMP/zapfast" rev-parse HEAD)
+          if [ "$pin" = "$head" ]; then
+            echo "upstream zapfast still at the pinned $pin, nothing to do"
+            echo "result=uptodate" >> "$GITHUB_OUTPUT"
+            echo "head=$head" >> "$GITHUB_OUTPUT"
+            echo "pin=$pin" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cd "$RUNNER_TEMP/zapfast"
+          if git am "$GITHUB_WORKSPACE"/patches/*.patch >"$RUNNER_TEMP/am.log" 2>&1; then
+            result=clean
+          else
+            result=conflict
+          fi
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+      - name: open pull request with the bumped pin
+        if: steps.replay.outputs.result == 'clean'
+        env:
+          REBASE_BOT_TOKEN: ${{ secrets.REBASE_BOT_TOKEN }}
+        run: |
+          set -eu
+          head=${{ steps.replay.outputs.head }}
+          pin=${{ steps.replay.outputs.pin }}
+          short=$(printf '%s' "$head" | cut -c1-10)
+          branch="rebase/upstream-$short"
+          title="rebase patches onto zapfast $short"
+          if curl -fsS -H "Authorization: token $REBASE_BOT_TOKEN" \
+              "$FORGEJO_API/issues?state=open&type=pulls" | grep -qF "rebase/upstream-$short"; then
+            echo "pull request for $short already open, skipping"
+            exit 0
+          fi
+          git config user.name 'zapfast-web CI'
+          git config user.email 'ci@localhost'
+          git checkout -b "$branch"
+          git update-index --cacheinfo "160000,$head,vendor/zapfast"
+          git commit -m "chore: bump zapfast pin to $short" -m "The patch series applies clean onto upstream zapfast $head. Rebased by the weekly rebase bot."
+          remote="${{ github.server_url }}/${{ github.repository }}.git"
+          git push "https://oauth2:${REBASE_BOT_TOKEN}@${remote#https://}" "$branch"
+          changes=$(git -C "$RUNNER_TEMP/zapfast" log --oneline "$pin..$head" | head -n 30)
+          jq -n --arg head "$head" --arg changes "$changes" \
+            '{title: ("rebase patches onto zapfast " + $head[0:10]),
+              body: ("Upstream zapfast moved. The patch series applies clean.\n\nUpstream commits since the pin:\n" + $changes),
+              head: ("rebase/upstream-" + $head[0:10]),
+              base: "main"}' > "$RUNNER_TEMP/pr.json"
+          curl -fsS -X POST "$FORGEJO_API/pulls" \
+            -H "Authorization: token $REBASE_BOT_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$RUNNER_TEMP/pr.json"
+      - name: open issue on patch conflicts
+        if: steps.replay.outputs.result == 'conflict'
+        env:
+          REBASE_BOT_TOKEN: ${{ secrets.REBASE_BOT_TOKEN }}
+        run: |
+          set -eu
+          head=${{ steps.replay.outputs.head }}
+          short=$(printf '%s' "$head" | cut -c1-10)
+          title="patch series conflicts on zapfast $short"
+          if curl -fsS -H "Authorization: token $REBASE_BOT_TOKEN" \
+              "$FORGEJO_API/issues?state=open" | grep -qF "$title"; then
+            echo "conflict issue already open, skipping"
+            exit 0
+          fi
+          tail -n 40 "$RUNNER_TEMP/am.log" > "$RUNNER_TEMP/am-tail.log" || true
+          jq -Rs --arg title "$title" \
+            '{title: $title,
+              body: ("git am failed replaying the series onto upstream zapfast. Last lines:\n\n```\n" + . + "\n```")}' \
+            "$RUNNER_TEMP/am-tail.log" > "$RUNNER_TEMP/issue.json"
+          curl -fsS -X POST "$FORGEJO_API/issues" \
+            -H "Authorization: token $REBASE_BOT_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$RUNNER_TEMP/issue.json"

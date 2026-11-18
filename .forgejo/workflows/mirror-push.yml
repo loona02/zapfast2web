@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: mirror-push
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  mirror:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: ./scripts/build-wasm.sh --required
+      - name: push source and wasm to the GitHub mirror
+        env:
+          MIRROR_REPO_URL: ${{ vars.MIRROR_REPO_URL }}
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
+        run: |
+          set -eu
+          if [ -z "$MIRROR_REPO_URL" ] || [ -z "$MIRROR_SSH_KEY" ] || [ -z "$MIRROR_KNOWN_HOSTS" ]; then
+            echo "set vars.MIRROR_REPO_URL, secrets.MIRROR_SSH_KEY and secrets.MIRROR_KNOWN_HOSTS first" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$MIRROR_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          git clone "$MIRROR_REPO_URL" "$RUNNER_TEMP/mirror"
+          rsync -a --delete --exclude .git ./ "$RUNNER_TEMP/mirror/"
+          git -C "$RUNNER_TEMP/mirror" add -A
+          if git -C "$RUNNER_TEMP/mirror" diff --cached --quiet && git -C "$RUNNER_TEMP/mirror" rev-parse -q --verify HEAD >/dev/null; then
+            echo "mirror content unchanged"
+          else
+            git -C "$RUNNER_TEMP/mirror" -c user.name='zapfast-web CI' -c user.email='ci@localhost' \
+              commit -m "build: add prebuilt wasm for ${GITHUB_REF_NAME}"
+          fi
+          git -C "$RUNNER_TEMP/mirror" push --force origin HEAD:main
