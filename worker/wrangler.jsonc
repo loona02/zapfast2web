@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zapfast-web",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-18",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PUSH_COMPANION",
+        "class_name": "PushCompanion"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PushCompanion"]
+    }
+  ],
+  "vars": {
+    "PUSH_ALARM_SECONDS": "30"
+  }
+}
