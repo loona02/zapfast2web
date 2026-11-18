@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# CI shit
+worker/public/*.wasm
+worker/dist/
+worker/node_modules/
+worker/.wrangler/
+target/
+web/target/

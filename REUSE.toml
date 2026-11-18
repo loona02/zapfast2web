@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+version = 1
+
+# Files that cannot carry comment headers.
+[[annotations]]
+path = ["**/*.md", "**/*.json", "**/*.jsonc", "**/*.html"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Loona Buckzø <moonlighthowling666@duck.com>"
+SPDX-License-Identifier = "GPL-3.0-or-later"
