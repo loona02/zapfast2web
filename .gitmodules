@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[submodule "vendor/zapfast"]
+	path = vendor/zapfast
+	url = https://github.com/crmne/zapfast.git
+	shallow = true
