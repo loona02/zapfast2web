@@ -1,30 +1,56 @@
 # zapfast-web
 
+> [WARNING]
+> Shitty readme ahead!
+
 ZapFast's interface as a self-hosted WhatsApp PWA. The whole app, including
 E2E decryption, runs in your browser; a Cloudflare Worker on the free plan
-only delivers notification metadata (web push, ntfy) while the app is
-closed. Single-user: you deploy your own worker, nobody else's.
+only delivers notification metadata (web push, ntfy) while the app is closed.
+Single-user: you deploy your own worker, nobody else's.
 
-Status: scaffold. Nothing talks to WhatsApp yet. The worker deploys and
-serves a placeholder page.
+Status: scaffold. Nothing talks to WhatsApp yet. The worker (Rust) deploys
+and serves a placeholder page.
 
 ## Development setup
 
-Requirements: git, Node.js 20 or newer.
+Requirements: git, Rust 1.91 or newer (`rustup` installs it), the
+`wasm32-unknown-unknown` target, and Node.js 20 or newer.
 
     git clone --recurse-submodules https://codefloe.com/Loona/zapfast2web.git
     cd zapfast2web
     ./scripts/apply-patches.sh
 
-Build checks and the local worker:
+Clone the repo, then apply the patch series on top of the vendored zapfast
+submodule. The script prints `patch series applied` on success, or stops with
+a conflict message if the series needs a rebase.
 
-    cd worker
+## Building and running the worker
+
+The worker lives in `worker/` and is written in Rust on workers-rs. From that
+directory:
+
     npm install
     npm run check
-    npx wrangler dev
 
-`npx wrangler dev` serves http://localhost:8787: the placeholder page at
-`/` and a 501 JSON reply from `/api/setup`. Stop it with Ctrl-C.
+`check` runs clippy and rustfmt. Expect it to end with no output after
+`Finished`, that means the code is clean.
+
+    npm run dev
+
+Builds the wasm bundle and starts a local server at http://localhost:8787.
+You should see the placeholder page at `/`, a `{"error": "not implemented"}`
+JSON reply from `/api/setup`, and a WebSocket upgrade on `/ws/presence`.
+Stop it with Ctrl-C.
+
+## Deploying
+
+    cd worker
+    npx wrangler login
+    npm run deploy
+
+`wrangler login` opens a browser to authorize your Cloudflare account once.
+`deploy` rebuilds the bundle and pushes it. The command ends by printing the
+URL of your worker, something like `https://zapfast-web.<your-subdomain>.workers.dev`.
 
 ## License
 
