@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash rsync
+          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash build-essential rsync
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           . "$HOME/.cargo/env"
           rustup target add wasm32-unknown-unknown
