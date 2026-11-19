@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+# Agent handover document
+AGENTS.md
+
 # CI shit
 worker/build/
 worker/public/*.wasm

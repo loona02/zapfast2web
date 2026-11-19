@@ -17,13 +17,15 @@ concurrency:
 jobs:
   deploy:
     runs-on: [HELLHOUND-666]
-    container: rust:slim-bookworm
+    container: node:22-slim
     steps:
       - name: Install tools
         run: |
           set -euo pipefail
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates bash nodejs npm
+          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
           rustup target add wasm32-unknown-unknown
           cargo install worker-build --version 0.9.0 --locked
           rustc --version
@@ -42,6 +44,7 @@ jobs:
       - name: Build the worker
         run: |
           set -euo pipefail
+          . "$HOME/.cargo/env"
           cd source/worker
           worker-build --release
 

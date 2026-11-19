@@ -3,9 +3,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Repo variables and secrets this workflow reads:
-#   vars.MIRROR_REPO_URL: ssh clone URL of the GitHub mirror.
-#   secrets.MIRROR_SSH_KEY: deploy key with push access to the mirror.
-#   secrets.MIRROR_KNOWN_HOSTS: ssh known_hosts entries for github.com.
+#   vars.MIRROR_REPO_URL: https clone URL of the GitHub mirror.
+#   secrets.MIRROR_TOKEN: GitHub PAT with push access to the mirror.
 
 name: mirror-push
 
@@ -19,16 +18,19 @@ concurrency:
 jobs:
   mirror:
     runs-on: [HELLHOUND-666]
-    container: rust:slim-bookworm
+    container: node:22-slim
     steps:
       - name: Install tools
         run: |
           set -euo pipefail
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates bash nodejs npm rsync openssh-client
+          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash rsync
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
           rustup target add wasm32-unknown-unknown
           cargo install worker-build --version 0.9.0 --locked
           rustc --version
+          node --version
 
       - name: Checkout source
         env:
@@ -43,24 +45,23 @@ jobs:
       - name: Build the worker wasm
         run: |
           set -euo pipefail
+          . "$HOME/.cargo/env"
           cd source/worker
           worker-build --release
 
       - name: Push source and wasm to the GitHub mirror
         env:
           MIRROR_REPO_URL: ${{ vars.MIRROR_REPO_URL }}
-          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
-          MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
           set -eu
-          if [ -z "$MIRROR_REPO_URL" ] || [ -z "$MIRROR_SSH_KEY" ] || [ -z "$MIRROR_KNOWN_HOSTS" ]; then
-            echo "set vars.MIRROR_REPO_URL, secrets.MIRROR_SSH_KEY and secrets.MIRROR_KNOWN_HOSTS first" >&2
+          if [ -z "$MIRROR_REPO_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "set vars.MIRROR_REPO_URL and secrets.MIRROR_TOKEN first" >&2
             exit 1
           fi
-          mkdir -p ~/.ssh
-          printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "$MIRROR_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          MIRROR_HOST=$(printf '%s\n' "$MIRROR_REPO_URL" | sed 's|^https\?://||; s|/.*||')
+          echo "::add-mask::$MIRROR_TOKEN"
+          git config --global url."https://x-access-token:${MIRROR_TOKEN}@${MIRROR_HOST}".insteadOf "https://${MIRROR_HOST}"
           git clone "$MIRROR_REPO_URL" "$RUNNER_TEMP/mirror"
           rsync -a --delete \
             --exclude .git \

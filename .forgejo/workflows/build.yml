@@ -17,15 +17,17 @@ concurrency:
 jobs:
   worker:
     runs-on: [HELLHOUND-666]
-    container: rust:slim-bookworm
+    container: node:22-slim
     steps:
       - name: Install tools
         run: |
           set -euo pipefail
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates bash nodejs npm
-          rustup component add rustfmt clippy
+          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
           rustup target add wasm32-unknown-unknown
+          rustup component add rustfmt clippy
           cargo install worker-build --version 0.9.0 --locked
           rustc --version
           node --version
@@ -43,18 +45,21 @@ jobs:
       - name: Format check
         run: |
           set -euo pipefail
+          . "$HOME/.cargo/env"
           cd source/worker
           cargo fmt --check
 
       - name: Lint
         run: |
           set -euo pipefail
+          . "$HOME/.cargo/env"
           cd source/worker
           cargo clippy --target wasm32-unknown-unknown --all-targets
 
       - name: Build and wrangler dry-run
         run: |
           set -euo pipefail
+          . "$HOME/.cargo/env"
           cd source/worker
           worker-build --release
           npx --yes wrangler@4.164.0 deploy --dry-run
