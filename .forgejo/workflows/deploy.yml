@@ -2,26 +2,54 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+# Repo secrets this workflow reads:
+#   CLOUDFLARE_API_TOKEN (required): token with "Workers Scripts Edit" and "Account Settings Read" permissions.
+#   CLOUDFLARE_ACCOUNT_ID (required): self explanatory, the target account id.
+
 name: deploy
 
 on:
   workflow_dispatch:
 
+concurrency:
+  group: deploy
+
 jobs:
   deploy:
-    runs-on: self-hosted
+    runs-on: [HELLHOUND-666]
+    container: rust:slim-bookworm
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - run: ./scripts/build-wasm.sh
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-        working-directory: worker
-      - run: npx wrangler deploy
-        working-directory: worker
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq git ca-certificates bash nodejs npm
+          rustup target add wasm32-unknown-unknown
+          cargo install worker-build --version 0.9.0 --locked
+          rustc --version
+          node --version
+
+      - name: Checkout source
+        env:
+          TOKEN: ${{ forgejo.token }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$TOKEN"
+          FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
+          git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
+          git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
+
+      - name: Build the worker
+        run: |
+          set -euo pipefail
+          cd source/worker
+          worker-build --release
+
+      - name: Deploy to Cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          cd source/worker
+          npx --yes wrangler@4.164.0 deploy

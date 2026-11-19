@@ -8,19 +8,53 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ forgejo.ref_name }}
+  cancel-in-progress: ${{ forgejo.ref_name != 'main' }}
 
 jobs:
   worker:
-    runs-on: self-hosted
-    defaults:
-      run:
-        working-directory: worker
+    runs-on: [HELLHOUND-666]
+    container: rust:slim-bookworm
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npm run check
-      # deploy-button sanity: the config must build without an account
-      - run: npx wrangler deploy --dry-run
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq git ca-certificates bash nodejs npm
+          rustup component add rustfmt clippy
+          rustup target add wasm32-unknown-unknown
+          cargo install worker-build --version 0.9.0 --locked
+          rustc --version
+          node --version
+
+      - name: Checkout source
+        env:
+          TOKEN: ${{ forgejo.token }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$TOKEN"
+          FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
+          git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
+          git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
+
+      - name: Format check
+        run: |
+          set -euo pipefail
+          cd source/worker
+          cargo fmt --check
+
+      - name: Lint
+        run: |
+          set -euo pipefail
+          cd source/worker
+          cargo clippy --target wasm32-unknown-unknown --all-targets
+
+      - name: Build and wrangler dry-run
+        run: |
+          set -euo pipefail
+          cd source/worker
+          worker-build --release
+          npx --yes wrangler@4.164.0 deploy --dry-run

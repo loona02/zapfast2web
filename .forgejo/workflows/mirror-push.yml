@@ -2,21 +2,51 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+# Repo variables and secrets this workflow reads:
+#   vars.MIRROR_REPO_URL: ssh clone URL of the GitHub mirror.
+#   secrets.MIRROR_SSH_KEY: deploy key with push access to the mirror.
+#   secrets.MIRROR_KNOWN_HOSTS: ssh known_hosts entries for github.com.
+
 name: mirror-push
 
 on:
   push:
     tags: ["v*"]
 
+concurrency:
+  group: mirror-push
+
 jobs:
   mirror:
-    runs-on: self-hosted
+    runs-on: [HELLHOUND-666]
+    container: rust:slim-bookworm
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - run: ./scripts/build-wasm.sh --required
-      - name: push source and wasm to the GitHub mirror
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq git ca-certificates bash nodejs npm rsync openssh-client
+          rustup target add wasm32-unknown-unknown
+          cargo install worker-build --version 0.9.0 --locked
+          rustc --version
+
+      - name: Checkout source
+        env:
+          TOKEN: ${{ forgejo.token }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$TOKEN"
+          FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
+          git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
+          git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
+
+      - name: Build the worker wasm
+        run: |
+          set -euo pipefail
+          cd source/worker
+          worker-build --release
+
+      - name: Push source and wasm to the GitHub mirror
         env:
           MIRROR_REPO_URL: ${{ vars.MIRROR_REPO_URL }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
@@ -32,7 +62,16 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           printf '%s\n' "$MIRROR_KNOWN_HOSTS" > ~/.ssh/known_hosts
           git clone "$MIRROR_REPO_URL" "$RUNNER_TEMP/mirror"
-          rsync -a --delete --exclude .git ./ "$RUNNER_TEMP/mirror/"
+          rsync -a --delete \
+            --exclude .git \
+            --exclude .gitmodules \
+            --exclude vendor/ \
+            --exclude target/ \
+            --exclude node_modules/ \
+            --exclude .wrangler/ \
+            --exclude build/ \
+            ./source/ "$RUNNER_TEMP/mirror/"
+          rsync -a ./source/worker/build/ "$RUNNER_TEMP/mirror/worker/build/"
           git -C "$RUNNER_TEMP/mirror" add -A
           if git -C "$RUNNER_TEMP/mirror" diff --cached --quiet && git -C "$RUNNER_TEMP/mirror" rev-parse -q --verify HEAD >/dev/null; then
             echo "mirror content unchanged"
