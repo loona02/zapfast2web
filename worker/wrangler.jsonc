@@ -5,7 +5,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "zapfast-web",
-  "main": "src/index.ts",
+  "main": "build/index.js",
   "compatibility_date": "2026-11-18",
   "assets": {
     "directory": "./public",
