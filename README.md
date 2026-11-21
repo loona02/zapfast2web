@@ -54,5 +54,5 @@ URL of your worker, something like `https://zapfast-web.<your-subdomain>.workers
 
 ## License
 
-GPL-3.0-or-later, see `LICENSES/`. The vendored zapfast submodule keeps
+AGPL-3.0-or-later, see `LICENSES/`. The vendored zapfast submodule keeps
 its own MIT license.

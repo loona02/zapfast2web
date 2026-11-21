@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
 //
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 use worker::{
     durable_object, wasm_bindgen, DurableObject, Env, Request, Response, Result, State, WebSocket,
