@@ -10,3 +10,10 @@ path = ["**/*.md", "**/*.json", "**/*.jsonc", "**/*.html", "**/Cargo.lock", ".gi
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Loona Buckzø <moonlighthowling666@duck.com>"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# Generated artifacts
+[[annotations]]
+path = ["patches/**/*.patch", "web/pkg/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Loona Buckzø <moonlighthowling666@duck.com>"
+SPDX-License-Identifier = "AGPL-3.0-or-later"

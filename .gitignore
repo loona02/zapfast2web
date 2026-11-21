@@ -12,3 +12,7 @@ worker/node_modules/
 worker/.wrangler/
 target/
 web/target/
+
+# Local wasm builds
+web/pkg/zapfast_web*
+web/pkgdbg/

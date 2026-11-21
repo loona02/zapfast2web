@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "zapfast-web"
+version = "0.21.3"
+edition = "2024"
+description = "ZapFast in the browser"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zapfast = { path = "../vendor/zapfast" }
+eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts", "links"] }
+egui = "0.36.2"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "Window", "Document", "Element"] }
+
+[patch.crates-io]
+ecolor = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+eframe = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui-wgpu = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui-winit = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui_extras = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+egui_glow = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+emath = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+epaint = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "06da5ee2b57c16d5b2fb5240c7b22aaf305e1cfa" }
+winit = { git = "https://github.com/crmne/winit", rev = "dc09323e032a405a8a165aeda9ceb48b3251cebd" }
+
+[profile.release]
+opt-level = 2

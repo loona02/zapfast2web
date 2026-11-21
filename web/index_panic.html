@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com> -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head><meta charset="utf-8"><title>ZapFast debug</title></head>
+<body>
+<canvas id="zapfast-canvas" style="width:100vw;height:100vh"></canvas>
+<script>
+window.onerror = function(msg, src, line, col, err) {
+  fetch('/log?m=' + encodeURIComponent(msg + ' @ ' + src + ':' + line + ':' + col));
+  console.error('CAPTURED: ' + msg);
+  if (err && err.stack) { console.error('STACKY: ' + err.stack); }
+  else { console.error('STACKY: (no err.stack) msg=' + msg); }
+};
+window.addEventListener('unhandledrejection', function(e) {
+  fetch('/log?m=' + encodeURIComponent('rejection: ' + e.reason));
+  if (e.reason && e.reason.stack) { console.error('REJSTACK: ' + e.reason.stack); }
+});
+</script>
+<script type="module">
+import init from './pkgdbg/zapfast_web.js';
+init().catch(e => { fetch('/log?m=' + encodeURIComponent('init: ' + e)); });
+</script>
+</body>
+</html>
