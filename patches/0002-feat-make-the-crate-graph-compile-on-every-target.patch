@@ -1,0 +1,1567 @@
+From 601c44a212c5c40b5dd4d96d6c769b49b72a574d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:36:22 +0000
+Subject: [PATCH 02/24] feat: make the crate graph compile on every target
+
+Three registrations in lib.rs gate the whole port, so they land
+together with what they register: crate::time (std::time::Instant has
+no implementation on wasm32-unknown-unknown; web_time reads the same
+performance clock the page sees), archive_types (the archive's pure
+data types, shared by backend commands and UI screens while the
+rusqlite+SQLCipher archive itself stays desktop-only) and the file
+module (atomic writes through fastframe-file on native, the same
+sibling-then-move discipline over the platform storage on wasm).
+The Instant swap is mechanical across every measuring file; the url
+swap in geo/safety/ui replaces reqwest::Url with the url crate it
+re-exports, already in the tree and compiling on wasm.
+---
+ src/animation.rs               |  43 +++++++-
+ src/announcer.rs               |   3 +-
+ src/app/calls.rs               |   3 +-
+ src/app_lock.rs                |   3 +-
+ src/appearance.rs              |   4 +-
+ src/archive.rs                 |  37 +------
+ src/archive/broadcast_lists.rs |  21 ++--
+ src/archive/chat_export.rs     |   8 +-
+ src/archive/favorites.rs       |   9 +-
+ src/archive/pins.rs            |  25 +----
+ src/archive/polls.rs           |  15 +--
+ src/archive/stars.rs           |  10 +-
+ src/archive/stickers.rs        |  13 +--
+ src/archive_types.rs           | 130 +++++++++++++++++++++++
+ src/backend/read_sync.rs       |   5 +-
+ src/demo.rs                    |  36 +++----
+ src/demo/tour/calls.rs         |   3 +-
+ src/demo/tour/session.rs       |   2 +-
+ src/file.rs                    |  20 ++++
+ src/file/native.rs             |   3 +
+ src/file/web.rs                | 189 +++++++++++++++++++++++++++++++++
+ src/geo.rs                     |  10 +-
+ src/lib.rs                     |  14 +++
+ src/model.rs                   |   2 +-
+ src/safety.rs                  |  12 +--
+ src/time.rs                    |  13 +++
+ src/ui/call.rs                 |   2 +-
+ src/ui/image_preview.rs        |   8 +-
+ src/ui/info.rs                 |   6 +-
+ src/ui/keys.rs                 |   8 +-
+ src/util.rs                    |  13 ++-
+ src/video_rate.rs              |   3 +-
+ src/wallpaper.rs               |  10 +-
+ 33 files changed, 502 insertions(+), 181 deletions(-)
+ create mode 100644 src/archive_types.rs
+ create mode 100644 src/file.rs
+ create mode 100644 src/file/native.rs
+ create mode 100644 src/file/web.rs
+ create mode 100644 src/time.rs
+
+diff --git a/src/animation.rs b/src/animation.rs
+index db80c65..0348278 100644
+--- a/src/animation.rs
++++ b/src/animation.rs
+@@ -5,12 +5,14 @@
+ //! from memory, and a paused one keeps only its first frame, the poster, until
+ //! it plays.
+ 
++use crate::time::Instant;
+ use std::collections::{HashMap, HashSet};
+ use std::io::Read;
+ use std::path::{Path, PathBuf};
++#[cfg(not(target_family = "wasm"))]
+ use std::process::{Command, Stdio};
+ use std::sync::{Arc, Mutex};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use egui::{ColorImage, TextureHandle, TextureOptions};
+ 
+@@ -417,10 +419,19 @@ pub fn webp_moves(head: &[u8]) -> bool {
+             .any(|window| window == b"ANIM")
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ pub fn can_play_video() -> bool {
+     true
+ }
+ 
++/// The browser plays video through its own stack, which nothing wires
++/// yet, so nothing plays.
++#[cfg(target_family = "wasm")]
++pub fn can_play_video() -> bool {
++    false
++}
++
++#[cfg(not(target_family = "wasm"))]
+ /// Whether `ffmpeg` is available for other MP4 codecs.
+ fn ffmpeg_present() -> bool {
+     static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -448,7 +459,10 @@ fn decode(path: &Path, limit: usize) -> Option<Decoded> {
+         }
+         "webp" | "gif" => decode_image(path, &extension, limit),
+         "was" => crate::lottie::decode(path, limit).map(|frames| Decoded { frames }),
++        #[cfg(not(target_family = "wasm"))]
+         _ => decode_video(path, limit),
++        #[cfg(target_family = "wasm")]
++        _ => None,
+     }
+ }
+ 
+@@ -525,6 +539,7 @@ fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
+     Some(Decoded { frames: decoded })
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Decodes animated WebP with libwebp. It returns complete canvas frames,
+ /// unlike the `image` decoder, which did not apply frame disposal correctly.
+ fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
+@@ -561,6 +576,13 @@ fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
+     Some(Decoded { frames: decoded })
+ }
+ 
++#[cfg(target_family = "wasm")]
++fn decode_webp(_path: &Path, _limit: usize) -> Option<Decoded> {
++    // Still WebP went through decode_still already; nothing decodes an
++    // animated one here.
++    None
++}
++
+ fn to_color_image(image: &image::RgbaImage) -> ColorImage {
+     let image = if image.width() > MAX_WIDTH {
+         let height = (image.height() * MAX_WIDTH / image.width()).max(1);
+@@ -579,12 +601,22 @@ fn to_color_image(image: &image::RgbaImage) -> ColorImage {
+     )
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Decodes MP4 to scaled RGBA frames with `ffmpeg`.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
+     // Decode WhatsApp's H.264 MP4s in-process and use ffmpeg for other codecs.
+     decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
+ }
+ 
++#[cfg(target_family = "wasm")]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
++fn decode_video(_path: &Path, _limit: usize) -> Option<Decoded> {
++    // No video decoder is wired.
++    None
++}
++
++#[cfg(not(target_family = "wasm"))]
+ /// Decodes an MP4 video track in-process.
+ fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
+     let file = std::fs::File::open(path).ok()?;
+@@ -592,6 +624,7 @@ fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
+     decode_mp4_from(std::io::BufReader::new(file), size, limit)
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Decodes the video track of an MP4 of `size` bytes read from `reader`.
+ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
+     reader: R,
+@@ -689,6 +722,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
+ 
+ /// What an MP4 says about itself, with a picture from its start: what the
+ /// message sending it carries, so it shows as a video before it is downloaded.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub(crate) struct Poster {
+     /// A frame about a second in (openings are often black), scaled down.
+     /// `None` when the codec is not one decoded in-process.
+@@ -698,6 +732,7 @@ pub(crate) struct Poster {
+     pub seconds: u32,
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Reads the size, length, and a poster frame of the MP4 in `bytes`.
+ pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
+     let size = bytes.len() as u64;
+@@ -732,6 +767,7 @@ pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
+     })
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Frame `index` of a video (or its last, if shorter), for demo posters.
+ #[cfg(any(test, feature = "demo"))]
+ pub(crate) fn video_frame(path: &Path, index: usize) -> Option<ColorImage> {
+@@ -794,6 +830,7 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Converts and scales one decoded frame.
+ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
+     use openh264::formats::YUVSource;
+@@ -820,6 +857,7 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
+     Some(to_color_image(&scaled))
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Media time an MP4's edit list starts showing from, in track time units.
+ pub(crate) fn edit_shift(track: &mp4::Mp4Track) -> u64 {
+     track
+@@ -838,11 +876,13 @@ pub(crate) fn edit_shift(track: &mp4::Mp4Track) -> u64 {
+         .unwrap_or(0)
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ pub(crate) fn push_annex_b(out: &mut Vec<u8>, nal: &[u8]) {
+     out.extend_from_slice(&[0, 0, 0, 1]);
+     out.extend_from_slice(nal);
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Converts length-prefixed AVCC NAL units to Annex B start codes.
+ pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
+     let mut rest = sample;
+@@ -857,6 +897,7 @@ pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
+     if !ffmpeg_present() {
+         return None;
+diff --git a/src/announcer.rs b/src/announcer.rs
+index 762d13f..04b54d5 100644
+--- a/src/announcer.rs
++++ b/src/announcer.rs
+@@ -1,7 +1,8 @@
+ //! Spoken announcements for screen readers: two hidden live-region nodes
+ //! take turns, so a repeated message is still a change worth reading.
+ 
+-use std::time::{Duration, Instant};
++use crate::time::Instant;
++use std::time::Duration;
+ 
+ use egui::accesskit::{Live, Role};
+ 
+diff --git a/src/app/calls.rs b/src/app/calls.rs
+index 9fa131f..08f0a72 100644
+--- a/src/app/calls.rs
++++ b/src/app/calls.rs
+@@ -12,9 +12,10 @@
+ //! The tones follow the phase: the ringback while the peer's phone rings (the
+ //! protocol's `<preaccept>`), the ringtone while a call to us waits.
+ 
++use crate::time::Instant;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use super::{App, CALL_FAREWELL, notification_sound};
+ use crate::backend::{Backend, Command};
+diff --git a/src/app_lock.rs b/src/app_lock.rs
+index e7bb7c9..3cbe05e 100644
+--- a/src/app_lock.rs
++++ b/src/app_lock.rs
+@@ -8,9 +8,10 @@
+ //! checking or making one runs on its own thread because it takes tens of
+ //! milliseconds.
+ 
++use crate::time::Instant;
+ use std::sync::Arc;
+ use std::sync::mpsc::{Receiver, TryRecvError};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use crate::settings::{hex, unhex};
+ 
+diff --git a/src/appearance.rs b/src/appearance.rs
+index 2c078ba..6abc6bb 100644
+--- a/src/appearance.rs
++++ b/src/appearance.rs
+@@ -159,8 +159,8 @@ mod tests {
+     #[ignore]
+     fn the_desktop_portal_answers() {
+         let appearance = SystemAppearance::spawn(|| {});
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+-        while appearance.dark().is_none() && std::time::Instant::now() < deadline {
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(5);
++        while appearance.dark().is_none() && crate::time::Instant::now() < deadline {
+             std::thread::sleep(std::time::Duration::from_millis(20));
+         }
+         assert!(
+diff --git a/src/archive.rs b/src/archive.rs
+index 291efa8..961c39d 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -11,8 +11,11 @@ use crate::model::{
+     Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
+ };
+ 
++pub use crate::archive_types::{
++    Adopted, ArchivedSticker, Counts, DEFAULT_COLOR, Favorite, FavoriteSticker, LABEL_LIMIT,
++    NAME_LIMIT, PhoneSticker, Pinned, Pinner, PollVote, Removed, Starred,
++};
+ mod broadcast_lists;
+-pub use broadcast_lists::Adopted;
+ mod calls;
+ pub mod chat_export;
+ pub use calls::CALL_LOG_LIMIT;
+@@ -20,11 +23,8 @@ mod drafts;
+ mod encryption;
+ pub use encryption::{archive_key_identity, copy_archive_key, forget_archive_key};
+ mod favorites;
+-pub use favorites::Favorite;
+ mod labels;
+-pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
+ mod pins;
+-pub use pins::{Pinned, Pinner};
+ mod polls;
+ mod receipts;
+ mod reconcile;
+@@ -32,35 +32,6 @@ mod reconcile;
+ mod reconcile_tests;
+ mod stars;
+ mod stickers;
+-pub use polls::PollVote;
+-pub use stars::Starred;
+-pub use stickers::FavoriteSticker;
+-
+-/// Outcome of deleting or clearing a chat.
+-#[derive(Clone, Debug, Default)]
+-pub struct Removed {
+-    /// Whether a chat row was present before the change.
+-    pub existed: bool,
+-    /// Attachment paths the removed messages pointed at.
+-    pub media: Vec<PathBuf>,
+-}
+-
+-/// Recent phone sticker metadata, last-used time, and optional local file.
+-#[derive(Clone, Debug)]
+-pub struct PhoneSticker {
+-    pub hash: String,
+-    pub raw: Vec<u8>,
+-    pub last_used: i64,
+-    pub path: Option<std::path::PathBuf>,
+-}
+-
+-/// Downloaded chat sticker with its last-seen time and source message.
+-#[derive(Clone, Debug)]
+-pub struct ArchivedSticker {
+-    pub last_used: i64,
+-    pub path: std::path::PathBuf,
+-    pub raw: Option<Vec<u8>>,
+-}
+ 
+ pub struct Archive {
+     connection: Connection,
+diff --git a/src/archive/broadcast_lists.rs b/src/archive/broadcast_lists.rs
+index b14cf87..afcf7ad 100644
+--- a/src/archive/broadcast_lists.rs
++++ b/src/archive/broadcast_lists.rs
+@@ -11,16 +11,7 @@ use std::collections::HashSet;
+ use rusqlite::{OptionalExtension, params};
+ 
+ use super::{Archive, ChatKind, Reactions, Result, kind_name};
+-
+-/// What moving one broadcast-list chat did.
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-pub struct Adopted {
+-    /// Messages now in their senders' chats.
+-    pub moved: usize,
+-    /// Messages left in the list chat: their sender has no chat to go to,
+-    /// or that chat removed them.
+-    pub left: usize,
+-}
++use crate::archive_types::Adopted;
+ 
+ /// Finds a received message by the list it came through.
+ pub(super) const INDEX: &str = "
+@@ -310,7 +301,7 @@ mod tests {
+     use std::path::Path;
+ 
+     use super::*;
+-    use crate::archive::PollVote;
++    use crate::archive_types::PollVote;
+     use crate::model::{Content, Media, Message};
+ 
+     const LIST: &str = "1234567890@broadcast";
+@@ -724,7 +715,7 @@ mod tests {
+                  SELECT '1@s.whatsapp.net', 'd' || i, '1@s.whatsapp.net', i % 2, i, '{}' FROM n;",
+             )
+             .unwrap();
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         let lists = archive.received_broadcast_lists().unwrap();
+         let took = started.elapsed();
+         assert_eq!(lists.len(), 1);
+@@ -1158,7 +1149,7 @@ mod tests {
+             .unwrap();
+         connection.execute_batch("COMMIT").unwrap();
+ 
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         let lists = archive.received_broadcast_lists().unwrap();
+         let scan = started.elapsed();
+         let mut moves = Vec::new();
+@@ -1167,11 +1158,11 @@ mod tests {
+                 .iter()
+                 .map(|sender| (sender.clone(), sender.clone(), "fixture".to_owned()))
+                 .collect();
+-            let started = std::time::Instant::now();
++            let started = crate::time::Instant::now();
+             let adopted = archive.adopt_broadcast_list(list, &names).unwrap();
+             moves.push((senders.len(), adopted, started.elapsed()));
+         }
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         let again = archive.received_broadcast_lists().unwrap();
+         eprintln!(
+             "scan {scan:?} for {} lists; moves {moves:?}; next start {:?} for {} lists",
+diff --git a/src/archive/chat_export.rs b/src/archive/chat_export.rs
+index 0ab3642..12eacef 100644
+--- a/src/archive/chat_export.rs
++++ b/src/archive/chat_export.rs
+@@ -9,17 +9,11 @@ use rusqlite::params;
+ use zip::write::SimpleFileOptions;
+ 
+ use super::Archive;
++pub use crate::archive_types::Counts;
+ use crate::model::Content;
+ 
+ const PAGE: i64 = 128;
+ 
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-pub struct Counts {
+-    pub messages: u64,
+-    pub files: u64,
+-    pub missing: u64,
+-}
+-
+ impl Archive {
+     /// A separate, verified SQLCipher reader. No migrations or new archive may be created.
+     pub(crate) fn export_reader(path: &Path) -> Result<Self> {
+diff --git a/src/archive/favorites.rs b/src/archive/favorites.rs
+index d301ed0..7fddc6a 100644
+--- a/src/archive/favorites.rs
++++ b/src/archive/favorites.rs
+@@ -15,6 +15,7 @@ use std::collections::HashSet;
+ use rusqlite::Connection;
+ 
+ use super::{Archive, OptionalExtension, Result, params};
++use crate::archive_types::Favorite;
+ 
+ pub const SCHEMA: &str = "
+ CREATE TABLE IF NOT EXISTS favorites (
+@@ -31,14 +32,6 @@ CREATE TABLE IF NOT EXISTS favorite_changes (
+ 
+ const SYNCED_AT: &str = "favorites_synced_at";
+ 
+-/// One favorite as the phone names it: the canonical chat id for the list
+-/// here, and the JID to send back so the phone recognises its own entry.
+-#[derive(Clone, Debug, PartialEq, Eq)]
+-pub struct Favorite {
+-    pub chat: String,
+-    pub jid: String,
+-}
+-
+ /// Favorites marked by a build that kept them on this computer only lived in
+ /// `chats.favorite`. Each becomes a queued addition, merged into the phone's
+ /// list once it is known.
+diff --git a/src/archive/pins.rs b/src/archive/pins.rs
+index 2f1e165..44124d3 100644
+--- a/src/archive/pins.rs
++++ b/src/archive/pins.rs
+@@ -10,6 +10,7 @@ use std::collections::HashSet;
+ use rusqlite::params;
+ 
+ use super::{Archive, Result};
++use crate::archive_types::{Pinned, Pinner};
+ 
+ pub const SCHEMA: &str = "
+ CREATE TABLE IF NOT EXISTS message_pins (
+@@ -28,15 +29,6 @@ CREATE INDEX IF NOT EXISTS message_pins_by_chat ON message_pins (chat, pinned_at
+ /// Active pins one chat may keep, matching WhatsApp.
+ pub const MAX_ACTIVE: usize = 3;
+ 
+-/// Who pinned a message, for the notice the chat shows.
+-#[derive(Clone, Debug, PartialEq, Eq)]
+-pub struct Pinner {
+-    /// Whether this account made the pin.
+-    pub by_me: bool,
+-    /// Who made it, when it was someone else.
+-    pub sender: String,
+-}
+-
+ impl Pinner {
+     /// This account, which is who pins from this window.
+     pub fn here() -> Self {
+@@ -47,21 +39,6 @@ impl Pinner {
+     }
+ }
+ 
+-/// One pinned message, as the line under the chat header shows it.
+-#[derive(Clone, Debug)]
+-pub struct Pinned {
+-    pub chat: String,
+-    pub id: String,
+-    pub pinned_at: i64,
+-    pub expires_at: i64,
+-    /// The message's own words, whole, for the line under the header.
+-    pub text: String,
+-    pub from_me: bool,
+-    pub sent_at: i64,
+-    /// Who made the pin, for the notice in the chat.
+-    pub pinner: Pinner,
+-}
+-
+ impl Archive {
+     /// Whether this chat already holds the WhatsApp pin cap.
+     pub fn pin_full(&self, chat: &str, id: &str, now: i64) -> Result<bool> {
+diff --git a/src/archive/polls.rs b/src/archive/polls.rs
+index 1bc2a5b..0f46919 100644
+--- a/src/archive/polls.rs
++++ b/src/archive/polls.rs
+@@ -1,6 +1,7 @@
+ //! Durable poll definitions and the latest vote from each sender.
+ 
+ use super::{Archive, Result};
++use crate::archive_types::PollVote;
+ use rusqlite::{OptionalExtension, params};
+ 
+ pub const SCHEMA: &str = "
+@@ -28,20 +29,6 @@ CREATE TRIGGER IF NOT EXISTS delete_polls AFTER DELETE ON messages BEGIN
+ END;
+ ";
+ 
+-#[derive(Clone, Debug)]
+-pub struct PollVote {
+-    pub chat: String,
+-    pub poll: String,
+-    pub voter: String,
+-    /// Original wire identity, retained for vote decryption across LID migration.
+-    pub sender: String,
+-    pub update_id: String,
+-    pub at: i64,
+-    pub from_me: bool,
+-    pub choices: Option<Vec<usize>>,
+-    pub encrypted: Option<Vec<u8>>,
+-}
+-
+ impl Archive {
+     pub fn mark_poll_history(&self, chat: &str, id: &str) -> Result<()> {
+         self.connection.execute(
+diff --git a/src/archive/stars.rs b/src/archive/stars.rs
+index 4cf080b..d4e25e5 100644
+--- a/src/archive/stars.rs
++++ b/src/archive/stars.rs
+@@ -19,6 +19,7 @@ use std::collections::HashSet;
+ use rusqlite::params;
+ 
+ use super::{Archive, Result};
++use crate::archive_types::Starred;
+ use crate::model::Content;
+ 
+ pub const SCHEMA: &str = "
+@@ -32,15 +33,6 @@ CREATE TABLE IF NOT EXISTS stars (
+ CREATE INDEX IF NOT EXISTS stars_by_time ON stars (starred_at);
+ ";
+ 
+-/// One starred message, as the list shows it.
+-#[derive(Clone, Debug)]
+-pub struct Starred {
+-    /// The message itself, whole. Personal data: never logged.
+-    pub message: crate::model::Message,
+-    /// Unix seconds of the moment the star was confirmed.
+-    pub starred_at: i64,
+-}
+-
+ impl Archive {
+     /// Records a star or an unstar at `at` (Unix seconds).
+     ///
+diff --git a/src/archive/stickers.rs b/src/archive/stickers.rs
+index 5d71861..aaf6539 100644
+--- a/src/archive/stickers.rs
++++ b/src/archive/stickers.rs
+@@ -13,6 +13,7 @@
+ use std::collections::HashMap;
+ 
+ use super::{Archive, Result, params};
++use crate::archive_types::FavoriteSticker;
+ 
+ pub const SCHEMA: &str = "
+ CREATE TABLE IF NOT EXISTS removed_recent_stickers (
+@@ -28,18 +29,6 @@ CREATE TABLE IF NOT EXISTS favorite_stickers (
+ );
+ ";
+ 
+-/// One favorite sticker's sync state.
+-#[derive(Clone, Debug, PartialEq)]
+-pub struct FavoriteSticker {
+-    pub favorite: bool,
+-    /// When it last changed, in Unix milliseconds.
+-    pub updated_at: i64,
+-    /// The encoded `StickerAction` with the sticker's CDN references.
+-    pub action: Option<Vec<u8>>,
+-    /// Whether the phone has this state.
+-    pub pushed: bool,
+-}
+-
+ impl Archive {
+     /// Hides a sticker from Recent for every use up to `at` (Unix seconds).
+     pub fn remove_recent_sticker(&self, hash: &str, at: i64) -> Result<()> {
+diff --git a/src/archive_types.rs b/src/archive_types.rs
+new file mode 100644
+index 0000000..ede191e
+--- /dev/null
++++ b/src/archive_types.rs
+@@ -0,0 +1,130 @@
++//! The archive's data types, shared by every target.
++//!
++//! The archive itself (SQLite, SQLCipher) is desktop-only: the browser
++//! build has no archive. These types cross the boundary now because the
++//! backend's commands and events, and the UI's screens, name them on both
++//! builds. Pure data only: no connection, no queries, nothing that needs
++//! the database to exist.
++
++use crate::model::Message;
++
++/// Outcome of deleting or clearing a chat.
++#[derive(Clone, Debug, Default)]
++pub struct Removed {
++    /// Whether a chat row was present before the change.
++    pub existed: bool,
++    /// Attachment paths the removed messages pointed at.
++    pub media: Vec<std::path::PathBuf>,
++}
++
++/// One vote on a poll, as the poll UI shows it.
++#[derive(Clone, Debug)]
++pub struct PollVote {
++    pub chat: String,
++    pub poll: String,
++    pub voter: String,
++    /// Original wire identity, retained for vote decryption across LID migration.
++    pub sender: String,
++    pub update_id: String,
++    pub at: i64,
++    pub from_me: bool,
++    pub choices: Option<Vec<usize>>,
++    pub encrypted: Option<Vec<u8>>,
++}
++
++/// One starred message, as the list shows it.
++#[derive(Clone, Debug)]
++pub struct Starred {
++    /// The message itself, whole. Personal data: never logged.
++    pub message: Message,
++    /// Unix seconds of the moment the star was confirmed.
++    pub starred_at: i64,
++}
++
++/// Who pinned a message, for the notice the chat shows.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Pinner {
++    /// Whether this account made the pin.
++    pub by_me: bool,
++    /// Who made it, when it was someone else.
++    pub sender: String,
++}
++
++/// One pinned message, as the line under the chat header shows it.
++#[derive(Clone, Debug)]
++pub struct Pinned {
++    pub chat: String,
++    pub id: String,
++    pub pinned_at: i64,
++    pub expires_at: i64,
++    /// The message's own words, whole, for the line under the header.
++    pub text: String,
++    pub from_me: bool,
++    pub sent_at: i64,
++    /// Who made the pin, for the notice in the chat.
++    pub pinner: Pinner,
++}
++
++/// Counts of what a chat export contains.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Counts {
++    pub messages: u64,
++    pub files: u64,
++    pub missing: u64,
++}
++
++/// How many labels one account may keep.
++pub const LABEL_LIMIT: usize = 20;
++
++/// The longest label name accepted.
++pub const NAME_LIMIT: usize = 32;
++
++/// The colour a new label starts with, before it is changed.
++pub const DEFAULT_COLOR: &str = "#3b82f6";
++
++/// One favorite as the phone names it: the canonical chat id for the list
++/// here, and the JID to send back so the phone recognises its own entry.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Favorite {
++    pub chat: String,
++    pub jid: String,
++}
++
++/// One favorite sticker's sync state.
++#[derive(Clone, Debug, PartialEq)]
++pub struct FavoriteSticker {
++    pub favorite: bool,
++    /// When it last changed, in Unix milliseconds.
++    pub updated_at: i64,
++    /// The encoded `StickerAction` with the sticker's CDN references.
++    pub action: Option<Vec<u8>>,
++    /// Whether the phone has this state.
++    pub pushed: bool,
++}
++
++/// What moving one broadcast-list chat did.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Adopted {
++    /// Messages now in their senders' chats.
++    pub moved: usize,
++    /// Messages left in the list chat: their sender has no chat to go to,
++    /// or that chat removed them.
++    pub left: usize,
++}
++
++/// A sticker the phone sent, as the picker's phone tab shows it.
++#[derive(Clone, Debug)]
++pub struct PhoneSticker {
++    pub hash: String,
++    pub raw: Vec<u8>,
++    pub last_used: i64,
++    pub path: Option<std::path::PathBuf>,
++}
++
++/// Downloaded chat sticker with its last-seen time and source message.
++#[derive(Clone, Debug)]
++pub struct ArchivedSticker {
++    pub last_used: i64,
++    pub path: std::path::PathBuf,
++    pub raw: Option<Vec<u8>>,
++}
+diff --git a/src/backend/read_sync.rs b/src/backend/read_sync.rs
+index 448e5d3..5c8a96a 100644
+--- a/src/backend/read_sync.rs
++++ b/src/backend/read_sync.rs
+@@ -3,13 +3,15 @@
+ //! Both a read and an unread mark are `markChatAsRead` actions, so they share
+ //! one queue and one backoff.
+ 
+-use std::time::{Duration, Instant};
++use crate::time::Instant;
++use std::time::Duration;
+ 
+ use crate::model::ChatId;
+ 
+ /// A failed collection blocks every pending chat, not just the failed chat.
+ /// The archive owns the durable queue; this only limits work on the connection.
+ #[derive(Default)]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub(super) struct ReadSync {
+     /// Chat, position, and whether the write marks the chat read.
+     in_flight: Option<(ChatId, i64, bool)>,
+@@ -17,6 +19,7 @@ pub(super) struct ReadSync {
+     failures: u32,
+ }
+ 
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ impl ReadSync {
+     pub fn ready(&self, now: Instant) -> bool {
+         self.in_flight.is_none() && self.retry_at.is_none_or(|retry| now >= retry)
+diff --git a/src/demo.rs b/src/demo.rs
+index 7376ee1..27c623d 100644
+--- a/src/demo.rs
++++ b/src/demo.rs
+@@ -970,7 +970,7 @@ pub fn populate(app: &mut App) {
+         vec![(
+             group_members[1].0.to_owned(),
+             crate::model::ChatActivity::Typing,
+-            std::time::Instant::now(),
++            crate::time::Instant::now(),
+         )],
+     );
+     app.presence.insert(
+@@ -3639,12 +3639,12 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
+                         (
+                             "491702222222@s.whatsapp.net".to_owned(),
+                             crate::model::ChatActivity::Typing,
+-                            std::time::Instant::now(),
++                            crate::time::Instant::now(),
+                         ),
+                         (
+                             "491703333333@s.whatsapp.net".to_owned(),
+                             crate::model::ChatActivity::Typing,
+-                            std::time::Instant::now(),
++                            crate::time::Instant::now(),
+                         ),
+                     ],
+                 );
+@@ -3658,7 +3658,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
+                     vec![(
+                         chat.to_owned(),
+                         crate::model::ChatActivity::RecordingAudio,
+-                        std::time::Instant::now() + std::time::Duration::from_secs(3600),
++                        crate::time::Instant::now() + std::time::Duration::from_secs(3600),
+                     )],
+                 );
+             }
+@@ -4389,7 +4389,7 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
+         // A call already up for three minutes and forty-one seconds, so the previews show the
+         // duration the way a real one counts it.
+         started: (!incoming)
+-            .then(|| std::time::Instant::now() - std::time::Duration::from_secs(221)),
++            .then(|| crate::time::Instant::now() - std::time::Duration::from_secs(221)),
+         muted: false,
+         camera_on: video,
+         remote_video: video && !incoming,
+@@ -13978,7 +13978,7 @@ mod tests {
+         downloads: &mut Vec<bool>,
+         done: impl Fn(&App, &[bool]) -> bool,
+     ) -> bool {
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(10);
+         loop {
+             render(app, ctx);
+             downloads.extend(
+@@ -13995,7 +13995,7 @@ mod tests {
+             if done(app, downloads) {
+                 return true;
+             }
+-            if std::time::Instant::now() > deadline {
++            if crate::time::Instant::now() > deadline {
+                 return false;
+             }
+             std::thread::sleep(std::time::Duration::from_millis(20));
+@@ -14087,9 +14087,9 @@ mod tests {
+                 );
+                 assert_eq!(sticker_media(&app).path, None);
+                 // Settled: no download starts by itself.
+-                let settled = std::time::Instant::now() + std::time::Duration::from_millis(200);
++                let settled = crate::time::Instant::now() + std::time::Duration::from_millis(200);
+                 render_until(&mut app, &ctx, &mut downloads, |_, _| {
+-                    std::time::Instant::now() > settled
++                    crate::time::Instant::now() > settled
+                 });
+                 assert!(
+                     downloads.is_empty(),
+@@ -14104,9 +14104,9 @@ mod tests {
+             // This time a good copy arrives under the same name.
+             std::fs::write(&path, stock::ANIMATED_STICKER).unwrap();
+             arrives(&events);
+-            let shown = std::time::Instant::now() + std::time::Duration::from_millis(500);
++            let shown = crate::time::Instant::now() + std::time::Duration::from_millis(500);
+             render_until(&mut app, &ctx, &mut downloads, |app, _| {
+-                sticker_media(app).path.is_none() || std::time::Instant::now() > shown
++                sticker_media(app).path.is_none() || crate::time::Instant::now() > shown
+             });
+             let media = sticker_media(&app);
+             assert_eq!(media.path.as_ref(), Some(&path), "animated: {animated}");
+@@ -14156,8 +14156,8 @@ mod tests {
+         let first = drawn(&mut app);
+         assert!(app.sticker_view.as_ref().expect("open").animated());
+         let mut seen = std::collections::HashSet::new();
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+-        while seen.len() < 3 && std::time::Instant::now() < deadline {
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(10);
++        while seen.len() < 3 && crate::time::Instant::now() < deadline {
+             std::thread::sleep(std::time::Duration::from_millis(30));
+             seen.extend(drawn(&mut app).difference(&first).copied());
+         }
+@@ -16782,7 +16782,7 @@ mod tests {
+             message: "key-fixture".into(),
+             path: sample_video(),
+         });
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         while clicked
+             .app
+             .video
+@@ -18402,7 +18402,7 @@ mod tests {
+         let mut app = app();
+         app.toast("Copied");
+         app.toast_error("Could not open the folder: permission denied");
+-        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
++        let long_ago = crate::time::Instant::now() - std::time::Duration::from_secs(60);
+         for toast in &mut app.toasts {
+             toast.created = long_ago;
+         }
+@@ -19060,7 +19060,7 @@ mod tests {
+             vec![(
+                 chat.clone(),
+                 crate::model::ChatActivity::Typing,
+-                std::time::Instant::now() + std::time::Duration::from_secs(3600),
++                crate::time::Instant::now() + std::time::Duration::from_secs(3600),
+             )],
+         );
+         render(&mut app, &ctx);
+@@ -24476,7 +24476,7 @@ mod picture_edge_tests {
+         // Wait for the actual decode before measuring stability. A fixed
+         // sleep can expire before the loader runs on a busy CI host.
+         let uri = crate::util::image_uri(&photo);
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(10);
+         loop {
+             frame(&mut app);
+             if matches!(
+@@ -24490,7 +24490,7 @@ mod picture_edge_tests {
+                 break;
+             }
+             assert!(
+-                std::time::Instant::now() < deadline,
++                crate::time::Instant::now() < deadline,
+                 "the sample picture did not decode"
+             );
+             std::thread::sleep(std::time::Duration::from_millis(5));
+diff --git a/src/demo/tour/calls.rs b/src/demo/tour/calls.rs
+index c49ceaf..36dc048 100644
+--- a/src/demo/tour/calls.rs
++++ b/src/demo/tour/calls.rs
+@@ -30,6 +30,7 @@
+ //! | 34.2 - 39.0 | The Calls page: today's three calls on top of the history        |
+ 
+ use super::{Cue, Gesture, Target, session};
++use crate::time::Instant;
+ use crate::{
+     app::App,
+     calls::{CallPhase, CallUpdate, GroupCall, Participant},
+@@ -37,7 +38,7 @@ use crate::{
+     ui::focus::Stop as Control,
+ };
+ use egui::PointerButton;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ /// Length of the tour, excluding its optional start delay.
+ pub const DURATION: Duration = Duration::from_secs(39);
+diff --git a/src/demo/tour/session.rs b/src/demo/tour/session.rs
+index 65df282..cf154be 100644
+--- a/src/demo/tour/session.rs
++++ b/src/demo/tour/session.rs
+@@ -319,7 +319,7 @@ pub fn respond(app: &mut App) {
+             Command::SetCallCamera(on) => update_call(app, |call| call.camera_on = on),
+             Command::AnswerCall => update_call(app, |call| {
+                 call.phase = crate::calls::CallPhase::Active;
+-                call.started = Some(std::time::Instant::now());
++                call.started = Some(crate::time::Instant::now());
+                 call.remote_video = call.video;
+                 call.camera_on = call.video;
+             }),
+diff --git a/src/file.rs b/src/file.rs
+new file mode 100644
+index 0000000..3271e6f
+--- /dev/null
++++ b/src/file.rs
+@@ -0,0 +1,20 @@
++//! Whole-file writes that never leave a file half written, through
++//! fastframe-file on the desktop.
++//!
++//! The browser build writes the same way over whatever storage the platform
++//! gave the paths module: write to a sibling, then move it over the target.
++//! The Writer, which exists so the window thread never waits for a disk, is
++//! a direct write on the browser, whose storage calls are already
++//! asynchronous under the hood.
++
++#[cfg(not(target_family = "wasm"))]
++mod native;
++
++#[cfg(not(target_family = "wasm"))]
++pub use native::*;
++
++#[cfg(target_family = "wasm")]
++mod web;
++
++#[cfg(target_family = "wasm")]
++pub use web::*;
+diff --git a/src/file/native.rs b/src/file/native.rs
+new file mode 100644
+index 0000000..8aa5a13
+--- /dev/null
++++ b/src/file/native.rs
+@@ -0,0 +1,3 @@
++//! The desktop implementation: fastframe-file, verbatim.
++
++pub use fastframe_file::{Access, FLUSH_TIMEOUT, Writer, write, write_private, write_with};
+diff --git a/src/file/web.rs b/src/file/web.rs
+new file mode 100644
+index 0000000..0aa8485
+--- /dev/null
++++ b/src/file/web.rs
+@@ -0,0 +1,189 @@
++//! The browser implementation: small state over `localStorage`, with the
++//! same write-a-sibling-then-move discipline as a filesystem.
++//!
++//! What the browser keeps for the app between visits splits in two: the
++//! device store lives on the OPFS sahpool the backend installs, and
++//! everything small and textual, settings and the account roster, lives
++//! here, on the origin's `localStorage`, which is synchronous, shared by
++//! every agent of the origin, and survives reloads and restarts. The key
++//! is the path itself, namespaced by the app, so the paths module's
++//! virtual tree maps straight onto it; binary media is no business of
++//! this twin (it never survives a reload on a browser anyway, the
++//! archive re-fetches it).
++
++use std::path::Path;
++use std::time::Duration;
++
++/// How long a flush waits before giving up; nothing waits on the browser.
++pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(4);
++
++/// What a new file may be read by. The browser's storage scopes by origin,
++/// so both variants write the same bytes.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Access {
++    #[default]
++    Default,
++    Private,
++}
++
++/// The storage key a path keeps its contents under.
++fn key(path: &Path) -> String {
++    format!("zapfast:{}", path.display())
++}
++
++/// Reads a file the twin wrote, as text.
++///
++/// A path this origin never wrote answers `NotFound`, the one error the
++/// callers already treat as "no such state yet".
++pub fn read_to_string(path: &Path) -> std::io::Result<String> {
++    let bytes = read(path)?;
++    String::from_utf8(bytes).map_err(|_| invalid("the file is not UTF-8"))
++}
++
++/// Reads a file the twin wrote.
++pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
++    let Some(window) = web_sys::window() else {
++        return Err(unavailable());
++    };
++    let storage = window
++        .local_storage()
++        .map_err(|_| unavailable())?
++        .ok_or_else(unavailable)?;
++    let found = storage
++        .get_item(&key(path))
++        .map_err(|_| unavailable())?
++        .ok_or_else(|| {
++            std::io::Error::new(
++                std::io::ErrorKind::NotFound,
++                "the file has not been written",
++            )
++        })?;
++    decode(&found)
++}
++
++/// An error no call site treats as state it knows about.
++fn unavailable() -> std::io::Error {
++    std::io::Error::new(std::io::ErrorKind::Unsupported, "no localStorage")
++}
++
++/// An error for a file that exists but cannot be returned.
++fn invalid(why: &str) -> std::io::Error {
++    std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_owned())
++}
++
++/// The bytes, from the base64 they were stored as.
++fn decode(stored: &str) -> std::io::Result<Vec<u8>> {
++    use base64::Engine as _;
++    base64::engine::general_purpose::STANDARD
++        .decode(stored)
++        .map_err(|_| invalid("the stored bytes are unreadable"))
++}
++
++/// The base64 spelling bytes take on the way in.
++fn encode(bytes: &[u8]) -> String {
++    use base64::Engine as _;
++    base64::engine::general_purpose::STANDARD.encode(bytes)
++}
++
++/// Replaces a file without ever leaving it half written: the write is
++/// one `setItem`, which the browser applies atomically per key.
++pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
++    write_with(path, Access::Default, |file| {
++        file.write_all(contents.as_ref())
++    })
++}
++
++/// The same write, for files only the user may read.
++pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
++    write_with(path, Access::Private, |file| {
++        file.write_all(contents.as_ref())
++    })
++}
++
++/// Writes the file in one `setItem`: the browser replaces a key's value
++/// atomically, so a reader sees the old contents or the new ones, never
++/// half of either, the same guarantee the sibling-then-move dance buys
++/// on a filesystem.
++pub fn write_with(
++    path: &Path,
++    _access: Access,
++    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
++) -> std::io::Result<()> {
++    let mut contents = Vec::new();
++    {
++        let mut file = StoreFile {
++            bytes: &mut contents,
++        };
++        write(&mut file)?;
++    }
++    let Some(window) = web_sys::window() else {
++        return Err(unavailable());
++    };
++    let storage = window
++        .local_storage()
++        .map_err(|_| unavailable())?
++        .ok_or_else(unavailable)?;
++    storage
++        .set_item(&key(path), &encode(&contents))
++        .map_err(|_| unavailable())
++}
++
++/// The `File` a `write_with` closure fills: bytes in memory, flushed to
++/// `localStorage` when the write returns.
++struct StoreFile<'a> {
++    bytes: &'a mut Vec<u8>,
++}
++
++impl std::io::Write for StoreFile<'_> {
++    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++        self.bytes.extend_from_slice(bytes);
++        Ok(bytes.len())
++    }
++    fn flush(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
++/// Writes on a thread of its own on the desktop. The browser's storage is
++/// already asynchronous behind these calls, so this writes in place.
++#[derive(Clone, Default)]
++pub struct Writer;
++
++impl Writer {
++    /// A writer.
++    pub fn new() -> Self {
++        Self
++    }
++
++    /// A writer that writes through `write`, for tests.
++    pub fn with_write(
++        write: impl Fn(&Path, &[u8], Access) -> std::io::Result<()> + Send + Sync + 'static,
++    ) -> Self {
++        let _ = write;
++        Self
++    }
++
++    /// Writes `contents` to `path`.
++    pub fn write(&self, path: &Path, contents: impl Into<Vec<u8>>, _access: Access) {
++        let _ = write(path, contents.into());
++    }
++
++    /// Writes, reporting the error to `report`.
++    pub fn write_or(
++        &self,
++        path: &Path,
++        contents: impl Into<Vec<u8>>,
++        access: Access,
++        report: impl FnOnce(std::io::Error),
++    ) {
++        if let Err(error) = write(path, contents.into()) {
++            let _ = access;
++            report(error);
++        }
++    }
++
++    /// Nothing is queued, so a flush always succeeds at once.
++    pub fn flush(&self, _timeout: Duration) -> bool {
++        true
++    }
++}
+diff --git a/src/geo.rs b/src/geo.rs
+index 891da1a..28d385f 100644
+--- a/src/geo.rs
++++ b/src/geo.rs
+@@ -53,7 +53,7 @@ pub fn map_url(spot: Spot) -> String {
+ /// server it redirects through. Following it would mean asking that server,
+ /// and ZapFast never does, so the dialog asks for the full link instead.
+ pub fn is_short_link(text: &str) -> bool {
+-    let Ok(url) = reqwest::Url::parse(text.trim()) else {
++    let Ok(url) = url::Url::parse(text.trim()) else {
+         return false;
+     };
+     matches!(url.scheme(), "http" | "https")
+@@ -75,7 +75,7 @@ enum Service {
+     OpenStreetMap,
+ }
+ 
+-fn service(url: &reqwest::Url) -> Option<Service> {
++fn service(url: &url::Url) -> Option<Service> {
+     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+     if matches!(host.as_str(), "maps.apple.com" | "maps.apple") {
+         return Some(Service::Apple);
+@@ -112,7 +112,7 @@ fn service(url: &reqwest::Url) -> Option<Service> {
+ /// `geo:` URI. Google's place markers name the exact spot, so they win over the
+ /// viewport around them. Links to other sites are not read.
+ fn link(text: &str) -> Option<Spot> {
+-    let url = reqwest::Url::parse(text).ok()?;
++    let url = url::Url::parse(text).ok()?;
+     if url.scheme() == "geo" {
+         return geo_uri(&url);
+     }
+@@ -140,7 +140,7 @@ fn link(text: &str) -> Option<Spot> {
+ /// Reads a `geo:` URI (RFC 5870): `geo:<lat>,<long>[,<alt>][;params]`. The
+ /// `geo:0,0?q=<lat>,<long>(Label)` form Android writes names its spot in the
+ /// query instead.
+-fn geo_uri(url: &reqwest::Url) -> Option<Spot> {
++fn geo_uri(url: &url::Url) -> Option<Spot> {
+     let coordinates = url.path().split(';').next().unwrap_or_default();
+     let spot = two(coordinates)?;
+     let asked = url
+@@ -180,7 +180,7 @@ fn openstreetmap_position(fragment: &str) -> Option<Spot> {
+ 
+ /// Reads a spot out of a link's query: one of the service's `keys` naming the
+ /// coordinates, or OpenStreetMap's `mlat` and `mlon` pair.
+-fn query_spot(url: &reqwest::Url, keys: &[&str]) -> Option<Spot> {
++fn query_spot(url: &url::Url, keys: &[&str]) -> Option<Spot> {
+     let mut latitude = None;
+     let mut longitude = None;
+     for (key, value) in url.query_pairs() {
+diff --git a/src/lib.rs b/src/lib.rs
+index 9519527..6be3414 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,6 +8,18 @@ pub mod app;
+ pub mod app_lock;
+ #[cfg(target_os = "linux")]
+ pub mod appearance;
++#[cfg(not(target_family = "wasm"))]
++pub mod archive;
++pub mod archive_types;
++// The wasm build has no archive module to name, so the shared types stand
++// in under the path every target's archive code already uses; one file
++// backs both module names.
++#[cfg(target_family = "wasm")]
++#[expect(
++    clippy::duplicate_mod,
++    reason = "the alias above is the point: both module paths must resolve to the one file"
++)]
++#[path = "archive_types.rs"]
+ pub mod archive;
+ pub mod audio;
+ pub mod autostart;
+@@ -26,6 +38,7 @@ pub mod clipboard;
+ pub mod demo;
+ pub mod diagnostics;
+ pub mod emoji;
++pub mod file;
+ pub mod geo;
+ pub mod group_admin;
+ pub mod i18n;
+@@ -54,6 +67,7 @@ pub mod sticker_meta;
+ pub mod sticker_search;
+ pub mod target;
+ pub mod theme;
++pub mod time;
+ pub mod timestretch;
+ pub mod transcript;
+ pub mod transport;
+diff --git a/src/model.rs b/src/model.rs
+index 7a20199..3c1c932 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -3,9 +3,9 @@
+ //! The backend translates protocol types into these models, keeping protobufs
+ //! out of views and giving the archive a stable shape.
+ 
++use crate::time::Instant;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+-use std::time::Instant;
+ 
+ use serde::{Deserialize, Serialize};
+ 
+diff --git a/src/safety.rs b/src/safety.rs
+index 2de7806..f6098f1 100644
+--- a/src/safety.rs
++++ b/src/safety.rs
+@@ -8,9 +8,9 @@ pub fn preview_url(value: &str) -> Option<String> {
+         return None;
+     }
+     let value = value.trim();
+-    let url = match reqwest::Url::parse(value) {
++    let url = match url::Url::parse(value) {
+         Ok(url) => url,
+-        Err(_) => reqwest::Url::parse(&format!("https://{value}")).ok()?,
++        Err(_) => url::Url::parse(&format!("https://{value}")).ok()?,
+     };
+     (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then(|| url.to_string())
+ }
+@@ -47,7 +47,7 @@ pub fn external_url(value: &str) -> Option<String> {
+     if value.chars().any(char::is_control) || value.contains('\\') {
+         return None;
+     }
+-    let url = reqwest::Url::parse(value).ok()?;
++    let url = url::Url::parse(value).ok()?;
+     match url.scheme() {
+         "http" | "https" if url.host_str().is_some() => Some(url.to_string()),
+         "mailto" if !url.path().is_empty() => Some(url.to_string()),
+@@ -74,7 +74,7 @@ pub fn group_invite_code(value: &str) -> Option<String> {
+     if trimmed.is_empty() {
+         return None;
+     }
+-    if let Ok(url) = reqwest::Url::parse(trimmed)
++    if let Ok(url) = url::Url::parse(trimmed)
+         && matches!(url.scheme(), "whatsapp" | "whatsapp-send")
+     {
+         let host = url.host_str().unwrap_or_default();
+@@ -117,7 +117,7 @@ fn http_group_invite_code(value: &str) -> Option<String> {
+         } else {
+             trimmed.to_owned()
+         };
+-    let url = reqwest::Url::parse(&url_to_parse).ok()?;
++    let url = url::Url::parse(&url_to_parse).ok()?;
+     if !matches!(url.scheme(), "http" | "https") {
+         return None;
+     }
+@@ -149,7 +149,7 @@ fn is_valid_group_invite_code(code: &str) -> bool {
+ /// voice call's (`/voice/`, or `/audio/` as whatsapp-rust writes it).
+ /// ZapFast joins these itself.
+ pub fn call_link(value: &str) -> Option<(String, bool)> {
+-    let url = reqwest::Url::parse(value.trim()).ok()?;
++    let url = url::Url::parse(value.trim()).ok()?;
+     if !matches!(url.scheme(), "http" | "https")
+         || !url.host_str()?.eq_ignore_ascii_case("call.whatsapp.com")
+     {
+diff --git a/src/time.rs b/src/time.rs
+new file mode 100644
+index 0000000..f409b7f
+--- /dev/null
++++ b/src/time.rs
+@@ -0,0 +1,13 @@
++//! A monotonic clock that exists on every target.
++//!
++//! `crate::time::Instant` has no implementation for `wasm32-unknown-unknown`,
++//! so the browser build takes `web_time::Instant`, which reads the same
++//! performance clock the page sees. Every other target re-exports std's.
++
++pub use core::time::Duration;
++
++#[cfg(not(target_family = "wasm"))]
++pub use std::time::Instant;
++
++#[cfg(target_family = "wasm")]
++pub use web_time::Instant;
+diff --git a/src/ui/call.rs b/src/ui/call.rs
+index 61c3d59..583c3eb 100644
+--- a/src/ui/call.rs
++++ b/src/ui/call.rs
+@@ -7,7 +7,7 @@
+ //! [`crate::calls::CallUpdate`], which the worker fills from the protocol's
+ //! own events. This module draws them and pushes [`Action`]s.
+ 
+-use std::time::Instant;
++use crate::time::Instant;
+ 
+ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOptions, Vec2, vec2};
+ 
+diff --git a/src/ui/image_preview.rs b/src/ui/image_preview.rs
+index 651ee68..b3d299f 100644
+--- a/src/ui/image_preview.rs
++++ b/src/ui/image_preview.rs
+@@ -1156,7 +1156,7 @@ mod tile_tests {
+                 let rect = Rect::from_min_size(pos2(16.0, 16.0), Vec2::splat(THUMB));
+                 let uri =
+                     thumbnail_uri(&ctx, "fixture", &item.id, item.thumbnail.as_ref().unwrap());
+-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
++                let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(2);
+                 loop {
+                     match egui::Image::new(uri.clone())
+                         .load_for_size(&ctx, rect.size())
+@@ -1168,7 +1168,7 @@ mod tile_tests {
+                         }
+                         egui::load::TexturePoll::Pending { .. } => {
+                             assert!(
+-                                std::time::Instant::now() < deadline,
++                                crate::time::Instant::now() < deadline,
+                                 "thumbnail did not load"
+                             );
+                             std::thread::sleep(std::time::Duration::from_millis(1));
+@@ -1237,7 +1237,7 @@ mod tile_tests {
+                 thumbnail: None,
+             };
+             let ctx = egui::Context::default();
+-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++            let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(10);
+             loop {
+                 let mut texture = None;
+                 let rect = Rect::from_min_size(pos2(20.0, 20.0), Vec2::splat(THUMB));
+@@ -1275,7 +1275,7 @@ mod tile_tests {
+                 }
+                 output.textures_delta.clear();
+                 assert!(
+-                    std::time::Instant::now() < deadline,
++                    crate::time::Instant::now() < deadline,
+                     "poster did not arrive"
+                 );
+                 std::thread::sleep(std::time::Duration::from_millis(10));
+diff --git a/src/ui/info.rs b/src/ui/info.rs
+index 2c2813f..eb07d12 100644
+--- a/src/ui/info.rs
++++ b/src/ui/info.rs
+@@ -1788,10 +1788,10 @@ pub fn tab_label(app: &App, tab: MediaTab) -> String {
+ /// The host an address opens, without a leading `www.`. It is parsed, not
+ /// sliced, so userinfo such as `bank.example@` cannot pose as the site.
+ pub fn domain(url: &str) -> String {
+-    let parsed = reqwest::Url::parse(url)
+-        .or_else(|_| reqwest::Url::parse(&format!("https://{url}")))
++    let parsed = url::Url::parse(url)
++        .or_else(|_| url::Url::parse(&format!("https://{url}")))
+         .ok();
+-    match parsed.as_ref().and_then(reqwest::Url::host_str) {
++    match parsed.as_ref().and_then(url::Url::host_str) {
+         Some(host) => host.trim_start_matches("www.").to_owned(),
+         None => url.to_owned(),
+     }
+diff --git a/src/ui/keys.rs b/src/ui/keys.rs
+index 55776cd..7531f83 100644
+--- a/src/ui/keys.rs
++++ b/src/ui/keys.rs
+@@ -1297,7 +1297,7 @@ mod tests {
+             direction: crate::model::CallDirection::Outgoing,
+             video: false,
+             phase: crate::calls::CallPhase::Active,
+-            started: Some(std::time::Instant::now()),
++            started: Some(crate::time::Instant::now()),
+             muted: false,
+             camera_on: false,
+             remote_video: false,
+@@ -1479,7 +1479,7 @@ mod tests {
+             direction: crate::model::CallDirection::Outgoing,
+             video: false,
+             phase: crate::calls::CallPhase::Active,
+-            started: Some(std::time::Instant::now()),
++            started: Some(crate::time::Instant::now()),
+             muted: false,
+             camera_on: false,
+             remote_video: false,
+@@ -1645,7 +1645,7 @@ mod tests {
+             direction: crate::model::CallDirection::Outgoing,
+             video: false,
+             phase: crate::calls::CallPhase::Active,
+-            started: Some(std::time::Instant::now()),
++            started: Some(crate::time::Instant::now()),
+             muted: false,
+             camera_on: false,
+             remote_video: false,
+@@ -2572,7 +2572,7 @@ mod tests {
+             direction: crate::model::CallDirection::Outgoing,
+             video: false,
+             phase: crate::calls::CallPhase::Active,
+-            started: Some(std::time::Instant::now()),
++            started: Some(crate::time::Instant::now()),
+             muted: false,
+             camera_on: false,
+             remote_video: false,
+diff --git a/src/util.rs b/src/util.rs
+index df0fd06..e59ca9d 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -69,6 +69,7 @@ pub fn twelve_hour_clock() -> bool {
+     *TWELVE_HOUR.get_or_init(clock_preference::twelve_hour)
+ }
+ 
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ /// Whether a time pattern uses a 12-hour hour field. Windows patterns spell
+ /// it `h`, ICU patterns `h` or `K`, and C formats `%I`, `%l`, or `%r`.
+ fn pattern_is_twelve_hour(pattern: &str) -> bool {
+@@ -751,10 +752,18 @@ fn french_phone(digits: &str) -> Option<String> {
+ }
+ 
+ /// The machine's hostname, or an empty string if it cannot be read.
++#[cfg(not(target_family = "wasm"))]
+ pub fn hostname() -> String {
+     gethostname::gethostname().to_string_lossy().into_owned()
+ }
+ 
++/// The browser names the device only to its own about: pages; WhatsApp sees
++/// the browser's own device name from the user agent.
++#[cfg(target_family = "wasm")]
++pub fn hostname() -> String {
++    "Web".to_owned()
++}
++
+ /// Stable id-derived avatar hue.
+ pub fn hue(seed: &str) -> f32 {
+     let mut hash: u32 = 2_166_136_261;
+@@ -1129,7 +1138,7 @@ mod tests {
+         let ctx = egui::Context::default();
+         egui_extras::install_image_loaders(&ctx);
+         let uri = super::image_uri(&path);
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(5);
+         loop {
+             match ctx.try_load_bytes(&uri).unwrap() {
+                 BytesPoll::Ready { bytes, .. } => {
+@@ -1137,7 +1146,7 @@ mod tests {
+                     break;
+                 }
+                 BytesPoll::Pending { .. } => {
+-                    assert!(std::time::Instant::now() < deadline);
++                    assert!(crate::time::Instant::now() < deadline);
+                     std::thread::sleep(std::time::Duration::from_millis(5));
+                 }
+             }
+diff --git a/src/video_rate.rs b/src/video_rate.rs
+index 8d280f4..22db803 100644
+--- a/src/video_rate.rs
++++ b/src/video_rate.rs
+@@ -18,9 +18,10 @@
+ //! [`RateControl`] is plain state driven by the peer's reports, so it can be tested without a call;
+ //! [`RateShare`] is what it publishes for the capture thread, which reads it between frames.
+ 
++use crate::time::Instant;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ /// One step of picture size and frame rate.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/src/wallpaper.rs b/src/wallpaper.rs
+index 9918b64..544860b 100644
+--- a/src/wallpaper.rs
++++ b/src/wallpaper.rs
+@@ -352,7 +352,7 @@ pub fn import(source: &Path, state: &Path) -> Result<PathBuf, String> {
+         (bytes, extension)
+     };
+     let target = state.join(format!("wallpaper.{extension}"));
+-    fastframe_file::write(&target, contents).map_err(|error| error.to_string())?;
++    crate::file::write(&target, contents).map_err(|error| error.to_string())?;
+     for other in EXTENSIONS.into_iter().filter(|other| *other != extension) {
+         let _ = std::fs::remove_file(state.join(format!("wallpaper.{other}")));
+     }
+@@ -526,9 +526,9 @@ mod tests {
+         let waker = crate::backend::Waker::default();
+         for path in [damaged, root.path().join("missing.jpg")] {
+             let mut custom = CustomImage::default();
+-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++            let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(10);
+             custom.sync(Some(&path), &waker);
+-            while custom.pending.is_some() && std::time::Instant::now() < deadline {
++            while custom.pending.is_some() && crate::time::Instant::now() < deadline {
+                 std::thread::yield_now();
+                 custom.sync(Some(&path), &waker);
+             }
+@@ -544,9 +544,9 @@ mod tests {
+         write_image(&path, 20, 10);
+         let waker = crate::backend::Waker::default();
+         let mut custom = CustomImage::default();
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(10);
+         custom.sync(Some(&path), &waker);
+-        while custom.ready().is_none() && std::time::Instant::now() < deadline {
++        while custom.ready().is_none() && crate::time::Instant::now() < deadline {
+             std::thread::yield_now();
+             custom.sync(Some(&path), &waker);
+         }
+-- 
+2.39.5
+

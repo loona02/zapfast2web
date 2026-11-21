@@ -1,0 +1,118 @@
+From 93f1f1c843ecab60afd36d10361754130b3be175 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:40:44 +0000
+Subject: [PATCH 19/24] feat: gate voice message codecs behind native
+
+Voice decode (Opus/Ogg to samples) and encode run the codec stack
+in-process. The browser decodes through its own media stack; until
+that phase both answer a typed error the UI renders, instead of a
+panic that would take the page down.
+---
+ src/voice.rs | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/src/voice.rs b/src/voice.rs
+index 3a2fb09..478c84b 100644
+--- a/src/voice.rs
++++ b/src/voice.rs
+@@ -2,19 +2,26 @@
+ //!
+ //! libopus is built into the app.
+ 
++#[cfg(not(target_family = "wasm"))]
++#[cfg(not(target_family = "wasm"))]
+ use std::io::Cursor;
+ 
+ /// Opus sample rate used for every mono clip.
+ pub const RATE: u32 = 48_000;
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ /// One Opus frame: 20 ms.
+ const FRAME: usize = 960;
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ /// Maximum decoded Opus packet size: 120 ms of stereo.
+ const LONGEST_PACKET: usize = 5760 * 2;
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ /// Number of bars in a WhatsApp voice-message waveform.
+ pub const BARS: usize = 64;
+ /// Target bitrate for speech, similar to the phone.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const BITRATE: i32 = 32_000;
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Mono samples at `RATE` from an OGG/Opus file.
+ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>, String> {
+     let bytes = without_stray_first_pages(bytes);
+@@ -63,6 +70,14 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>, String> {
+     Ok(out)
+ }
+ 
++/// The browser has no decoder wired, so a voice message's bytes cannot
++/// be turned into samples here.
++#[cfg(target_family = "wasm")]
++pub fn decode(_bytes: &[u8]) -> Result<Vec<f32>, String> {
++    Err("Voice messages do not decode in the browser yet".to_owned())
++}
++
++#[cfg(not(target_family = "wasm"))]
+ /// The OGG file without the beginning-of-stream pages that repeat one of
+ /// a stream already begun. Some phones write such a page in the middle of
+ /// a voice message; the phone skips it, the `ogg` reader refuses the whole
+@@ -102,6 +117,7 @@ fn without_stray_first_pages(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+     std::borrow::Cow::Owned(kept)
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ struct Stream {
+     decoder: opus::Decoder,
+     channels: usize,
+@@ -109,6 +125,7 @@ struct Stream {
+     tagged: bool,
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl Stream {
+     /// Reads the Opus identification header.
+     fn open(head: &[u8]) -> Result<Self, String> {
+@@ -135,6 +152,7 @@ impl Stream {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// An OGG/Opus file from mono samples at `RATE`.
+ pub fn encode(samples: &[f32]) -> Result<Vec<u8>, String> {
+     use ogg::PacketWriteEndInfo::{EndPage, EndStream, NormalPacket};
+@@ -190,6 +208,14 @@ pub fn encode(samples: &[f32]) -> Result<Vec<u8>, String> {
+     Ok(writer.into_inner())
+ }
+ 
++/// The browser has no encoder wired, so a take cannot be turned into
++/// Opus bytes here.
++#[cfg(target_family = "wasm")]
++pub fn encode(_samples: &[f32]) -> Result<Vec<u8>, String> {
++    Err("Voice messages do not encode in the browser yet".to_owned())
++}
++
++#[cfg(not(target_family = "wasm"))]
+ fn opus_head(pre_skip: u16) -> Vec<u8> {
+     let mut head = Vec::with_capacity(19);
+     head.extend_from_slice(b"OpusHead");
+@@ -202,6 +228,7 @@ fn opus_head(pre_skip: u16) -> Vec<u8> {
+     head
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ fn opus_tags() -> Vec<u8> {
+     let vendor = b"ZapFast";
+     let mut tags = Vec::with_capacity(20 + vendor.len());
+@@ -440,7 +467,7 @@ mod tests {
+             return;
+         };
+         let bytes = std::fs::read(path).expect("readable");
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         let samples = decode(&bytes).expect("decodes");
+         eprintln!(
+             "{} samples ({:.2} s), loudness {:.3}, in {:?}; bars {:?}",
+-- 
+2.39.5
+

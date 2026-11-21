@@ -1,0 +1,1066 @@
+From c9e3188f7732e3b55c0376cf8fda62b3670598ab Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:41:10 +0000
+Subject: [PATCH 21/24] feat: drive WhatsApp from the browser backend
+
+The wasm backend stops being a stub. The same protocol library the
+desktop worker runs now sits behind the same Backend interface, on the
+page's own event loop: a spawned local task owns a Bot whose transport
+is the browser's WebSocket (WHATSAPP_WEB_WS_URLS, first answer wins,
+callbacks bridged onto the library's async_channel events, RFC 6455
+close codes as the disconnect reasons), whose store is the library's
+wasm SQLite build, whose HTTP client is the page's fetch with
+redirect: manual exactly as the core's media-origin validation wants,
+and whose runtime spawns, sleeps and yields through
+wasm-bindgen-futures (spawn_blocking runs inline: the wasm build
+expects its hosts to do that).
+
+The pairing QR arrives as the first thing a fresh install sees: the
+link events map onto the same Event::Link statuses the app already
+draws, QR first, with the native camera deep link prefix. The desktop
+commands the Bot itself answers (Reconnect, Unlink through logout,
+Shutdown) reach it; every other command waits for the archive, which
+the browser build does not have, so the interface keeps its offline
+look exactly as the desktop does while its archive is locked.
+
+The Waker repaints through the app's egui::Context instead of a
+condvar: the web crate installs the runner's context once, and a waker
+with no window (a worker) stays silent. wasm_support holds the
+runtime, the fetch client, the console logger and the shared lock
+helper as a child of this module, so the patch carries everything it
+needs.
+---
+ src/backend.rs                     |  45 ++-
+ src/backend/worker.rs              |  13 +-
+ src/backend/worker/calls.rs        |   2 +-
+ src/backend/worker/early_events.rs |   3 +-
+ src/backend/worker/link_preview.rs |   2 +-
+ src/backend/worker/prefetch.rs     |   3 +-
+ src/backend/worker/sticker_pace.rs |   3 +-
+ src/backend_web.rs                 | 566 +++++++++++++++++++++++++++++
+ src/lib.rs                         |   5 +
+ src/wasm_support.rs                | 171 +++++++++
+ 10 files changed, 790 insertions(+), 23 deletions(-)
+ create mode 100644 src/backend_web.rs
+ create mode 100644 src/wasm_support.rs
+
+diff --git a/src/backend.rs b/src/backend.rs
+index 8a0deb6..4808c09 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -5,25 +5,40 @@
+ 
+ use std::path::PathBuf;
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
+ 
++#[cfg(not(target_family = "wasm"))]
++use crate::time::Instant;
++#[cfg(not(target_family = "wasm"))]
++use std::time::Duration;
++#[cfg(not(target_family = "wasm"))]
+ use tokio::sync::mpsc;
+ 
+ use crate::model::{
+     Chat, ChatActivity, ChatId, Contact, Gif, GifError, GifPage, Message, PollDraft, StickerPack,
+     StorageStats,
+ };
++#[cfg(not(target_family = "wasm"))]
+ use crate::paths::AccountDirs;
+ 
+ pub(crate) mod picture_edit;
+ 
+ // Re-exported so the picker can detect pasted Signal pack links.
+ mod read_sync;
++#[cfg(not(target_family = "wasm"))]
+ pub(crate) mod sticker_import;
++#[cfg(not(target_family = "wasm"))]
+ mod sticker_maker;
+ pub(crate) mod sticker_store;
++#[cfg(not(target_family = "wasm"))]
+ mod worker;
+-pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
++#[cfg(not(target_family = "wasm"))]
++pub use worker::host_owned_presence;
++
++/// WhatsApp keeps at most three pinned chats without WhatsApp Plus, and
++/// replaces an existing pin on the phone when a linked device adds a fourth.
++pub const PINNED_CHATS: usize = 3;
++/// WhatsApp Plus raises the limit to twenty.
++pub const PLUS_PINNED_CHATS: usize = 20;
+ 
+ /// Result of a deletion request, without protocol errors crossing the bridge.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -60,6 +75,7 @@ impl LinkStatus {
+     }
+ 
+     /// Stable, non-sensitive description suitable for the desktop log.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     pub(crate) fn log_label(&self) -> &'static str {
+         match self {
+             Self::Starting => "starting",
+@@ -81,7 +97,8 @@ mod tests {
+     /// and waits for one that ends in time.
+     #[test]
+     fn quitting_waits_for_the_runtime_only_until_the_deadline() {
+-        use std::time::{Duration, Instant};
++        use crate::time::Instant;
++        use std::time::Duration;
+         let (release, held) = std::sync::mpsc::channel::<()>();
+         let (mut busy, _) = super::Backend::detached();
+         busy.thread = Some(std::thread::spawn(move || {
+@@ -185,7 +202,7 @@ pub enum Command {
+     PollHistoryFailed {
+         chat: ChatId,
+         message: String,
+-        requested: std::time::Instant,
++        requested: crate::time::Instant,
+     },
+     CreatePoll {
+         chat: ChatId,
+@@ -270,11 +287,11 @@ pub enum Command {
+     },
+     ChatExportProgress {
+         request: u64,
+-        counts: crate::archive::chat_export::Counts,
++        counts: crate::archive_types::Counts,
+     },
+     ChatExportFinished {
+         request: u64,
+-        result: Result<Option<(PathBuf, crate::archive::chat_export::Counts)>, String>,
++        result: Result<Option<(PathBuf, crate::archive_types::Counts)>, String>,
+     },
+     /// Stores the open chat's unsent text, so it survives a restart.
+     SaveDraft {
+@@ -1329,11 +1346,11 @@ pub enum Event {
+     MessageUpdated(Box<Message>),
+     ChatExportProgress {
+         request: u64,
+-        counts: crate::archive::chat_export::Counts,
++        counts: crate::archive_types::Counts,
+     },
+     ChatExportFinished {
+         request: u64,
+-        result: Result<Option<(PathBuf, crate::archive::chat_export::Counts)>, String>,
++        result: Result<Option<(PathBuf, crate::archive_types::Counts)>, String>,
+     },
+     /// The account's media cache as measured, `None` when it could not be
+     /// read. `cleared` says the cache was just emptied, so files the
+@@ -1763,9 +1780,11 @@ pub enum Unsent {
+ }
+ 
+ /// Cross-thread window wake handle: repaints whichever window exists.
++#[cfg(not(target_family = "wasm"))]
+ pub use fastframe_shell::Waker;
+ 
+ /// UI handle to the backend runtime.
++#[cfg(not(target_family = "wasm"))]
+ pub struct Backend {
+     startup: Option<tokio::sync::oneshot::Sender<()>>,
+     commands: mpsc::UnboundedSender<Command>,
+@@ -1780,6 +1799,7 @@ pub struct Backend {
+     demo_waker: Waker,
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl Backend {
+     pub fn spawn(dirs: AccountDirs, waker: Waker) -> Self {
+         let (command_tx, command_rx) = mpsc::unbounded_channel();
+@@ -1842,7 +1862,7 @@ impl Backend {
+     }
+ 
+     /// A detached backend whose startup permit the test can watch.
+-    #[cfg(test)]
++    #[cfg(all(test, not(target_family = "wasm")))]
+     pub(crate) fn detached_with_startup() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+         let (mut backend, _) = Self::detached();
+         let (startup, started) = tokio::sync::oneshot::channel();
+@@ -1995,3 +2015,10 @@ impl Backend {
+         true
+     }
+ }
++
++#[cfg(target_family = "wasm")]
++#[path = "backend_web.rs"]
++mod web_backend;
++
++#[cfg(target_family = "wasm")]
++pub use web_backend::{Backend, Waker, forced_main_thread, set_context, wire};
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 3aeb753..8303097 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -3,11 +3,12 @@
+ //! Messages are archived before reaching the UI. Privacy ids (`@lid`) are
+ //! canonicalized to phone-number ids as soon as their mapping is known.
+ 
++use crate::time::Instant;
+ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+ use std::io::{self, Seek, SeekFrom, Write};
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use tokio::sync::{mpsc, oneshot};
+ use whatsapp_rust::download::MediaType;
+@@ -67,8 +68,8 @@ mod stickers;
+ mod write_batching;
+ 
+ use super::{
+-    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent, Waker,
+-    read_sync::ReadSync,
++    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, PINNED_CHATS, PLUS_PINNED_CHATS,
++    Refusal, SendTurn, Unsent, Waker, read_sync::ReadSync,
+ };
+ use crate::app::PAGE;
+ use crate::archive::Archive;
+@@ -589,12 +590,6 @@ fn discard_attachment_staging(dir: &Path) {
+     }
+ }
+ 
+-/// WhatsApp keeps at most three pinned chats without WhatsApp Plus, and
+-/// replaces an existing pin on the phone when a linked device adds a fourth.
+-pub const PINNED_CHATS: usize = 3;
+-/// WhatsApp Plus raises the limit to twenty.
+-pub const PLUS_PINNED_CHATS: usize = 20;
+-
+ /// Seven days: the pin length WhatsApp offers for a message pinned in a chat.
+ const PIN_SECS: i64 = 7 * 24 * 60 * 60;
+ /// Says in the log whether WhatsApp lets this device start calls, and group
+diff --git a/src/backend/worker/calls.rs b/src/backend/worker/calls.rs
+index 59289d1..5bc7a80 100644
+--- a/src/backend/worker/calls.rs
++++ b/src/backend/worker/calls.rs
+@@ -196,7 +196,7 @@ impl Worker {
+     /// Ends the call ringing here if its ring lapsed with no word of its end (see
+     /// [`calls::Call::ring_lapsed`]), filing it as missed, so it no longer holds the call slot.
+     pub(super) fn let_lapsed_ring_go(&mut self) {
+-        let now = std::time::Instant::now();
++        let now = crate::time::Instant::now();
+         let update = self
+             .call
+             .as_mut()
+diff --git a/src/backend/worker/early_events.rs b/src/backend/worker/early_events.rs
+index 5b8c389..b1e98ed 100644
+--- a/src/backend/worker/early_events.rs
++++ b/src/backend/worker/early_events.rs
+@@ -5,8 +5,9 @@
+ //! until their message is filed, and are dropped after [`MAX_AGE`] or beyond
+ //! [`MAX_WAITING`] of a kind.
+ 
++use crate::time::Instant;
+ use std::collections::VecDeque;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use super::HistoryReactionBody;
+ 
+diff --git a/src/backend/worker/link_preview.rs b/src/backend/worker/link_preview.rs
+index 3031007..53e508c 100644
+--- a/src/backend/worker/link_preview.rs
++++ b/src/backend/worker/link_preview.rs
+@@ -818,7 +818,7 @@ mod tests {
+ 
+     #[test]
+     fn thumbnail_refuses_huge_claims_before_decoding() {
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         let small = png(100, 100);
+         assert_eq!(thumbnail(&png_claiming(&small, 60000, 60000)), None);
+         // A real picture over the cap is refused too.
+diff --git a/src/backend/worker/prefetch.rs b/src/backend/worker/prefetch.rs
+index 5462505..84e16a6 100644
+--- a/src/backend/worker/prefetch.rs
++++ b/src/backend/worker/prefetch.rs
+@@ -1,8 +1,9 @@
+ //! Serial background phone-history prefetch.
+ 
+ use crate::model::{Chat, ChatId, ChatKind};
++use crate::time::Instant;
+ use std::collections::{HashMap, HashSet, VecDeque};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ /// Time between background requests. Each one wakes the phone, and an iPhone
+ /// says "Syncing with WhatsApp" for it, so they stay rare (#737).
+diff --git a/src/backend/worker/sticker_pace.rs b/src/backend/worker/sticker_pace.rs
+index 011bf3e..1fe0d1d 100644
+--- a/src/backend/worker/sticker_pace.rs
++++ b/src/backend/worker/sticker_pace.rs
+@@ -4,8 +4,9 @@
+ //! the next picture or sticker the reader sent failed too (#298, #307).
+ //! Opening the picker did the same with the chat stickers it fetches (#405).
+ 
++use crate::time::Instant;
+ use std::collections::{HashSet, VecDeque};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ /// Favorites started per tick of the worker's five-second clock.
+ const PER_TICK: usize = 2;
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+new file mode 100644
+index 0000000..85b46f3
+--- /dev/null
++++ b/src/backend_web.rs
+@@ -0,0 +1,566 @@
++//! The browser backend: the same protocol library the desktop worker
++//! drives, on the page's own event loop.
++//!
++//! The desktop's backend is a thread with a multi-thread tokio runtime
++//! and the SQLCipher archive; the browser has neither. What it has is
++//! `wasm_bindgen_futures::spawn_local`, a WebSocket the page dials
++//! itself, and the protocol library's wasm build, whose device store is
++//! SQLite on the OPFS sahpool VFS this module installs (an in-memory
++//! database on contexts where the install fails).
++//!
++//! So the bridge runs the worker's shape without the worker's mass:
++//! a spawned local task owns a `Bot`, forwards the commands the Bot
++//! itself answers (`Reconnect`, `Unlink`, `Shutdown`) and maps the
++//! link events, the pairing QR first of all, onto the same
++//! [`Event::Link`] statuses the app already draws. Every other command
++//! waits for the archive, which the browser build does not have; the
++//! interface keeps its offline-mode look until then, as the desktop
++//! does while its archive is locked.
++
++use std::sync::{Arc, OnceLock};
++
++use wasm_bindgen::JsCast as _;
++
++use super::{Command, Event, LinkStatus};
++use crate::time::Instant;
++
++/// The one context every waker of this page repaints through. The web
++/// crate installs it once the WebRunner exists; until then, and in a
++/// worker where no window ever will, wakers are simply silent.
++static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
++
++/// Wakes the interface: repaints through the app's `egui::Context`.
++///
++/// The desktop's waker is a condvar; the browser's is a repaint request,
++/// because the page paints on its own animation frames anyway.
++#[derive(Clone, Default)]
++pub struct Waker(
++    /// Held only so clones share something; wake reads the shared context.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
++    Arc<()>,
++);
++
++impl Waker {
++    pub fn wake(&self) {
++        if let Some(context) = CONTEXT.get() {
++            context.request_repaint();
++        }
++    }
++
++    /// Wakes the interface after `delay`; the browser's own frame pacing
++    /// draws the next frame anyway.
++    pub fn wake_after(&self, delay: std::time::Duration) {
++        if let Some(context) = CONTEXT.get() {
++            context.request_repaint_after(delay);
++        }
++    }
++}
++
++/// Installs the context every waker repaints through. The web crate calls
++/// this with the runner's context; the first call wins, because the
++/// context a window runs in does not change. Every waker sees it,
++/// including ones made before: they all read the same slot.
++pub fn set_context(context: egui::Context) {
++    let _ = CONTEXT.set(context);
++}
++
++/// UI handle to the backend runtime.
++pub struct Backend {
++    commands: tokio::sync::mpsc::UnboundedSender<Command>,
++    events: std::sync::mpsc::Receiver<Event>,
++    startup: Option<tokio::sync::oneshot::Sender<()>>,
++    offline: bool,
++}
++
++impl Backend {
++    pub fn spawn(dirs: crate::paths::AccountDirs, waker: Waker) -> Self {
++        // A window with module workers hosts the backend in one, and the
++        // page's half of the bridge stands in here; a worker (no window),
++        // a forced main thread, or an old browser runs the backend in
++        // place.
++        if let Some(bridged) = worker_bridge(&waker) {
++            return bridged;
++        }
++        let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
++        let (event_tx, event_rx) = std::sync::mpsc::channel();
++        let (startup, started) = tokio::sync::oneshot::channel();
++        let shutdown_waker = waker.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            if started.await.is_err() {
++                return;
++            }
++            run(dirs, event_tx, &mut command_rx, shutdown_waker).await;
++        });
++        Self {
++            commands: command_tx,
++            events: event_rx,
++            startup: Some(startup),
++            offline: false,
++        }
++    }
++
++    /// A disconnected backend and event sender for demos and tests.
++    pub fn detached() -> (Self, std::sync::mpsc::Sender<Event>) {
++        let (event_tx, event_rx) = std::sync::mpsc::channel();
++        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel::<Command>();
++        (
++            Self {
++                commands,
++                events: event_rx,
++                startup: None,
++                offline: true,
++            },
++            event_tx,
++        )
++    }
++
++    /// True while the backend holds no connection: before the first
++    /// link, after an unlink, and in every demo.
++    pub fn is_offline(&self) -> bool {
++        self.offline
++    }
++
++    /// Accepts a command. The link commands reach the Bot; the rest
++    /// waits for the archive.
++    pub fn send(&self, command: Command) {
++        let _ = self.commands.send(command);
++    }
++
++    /// Switches offline mode: the flag the interface reads; the loop
++    /// drops the connection once the archive gives it one to keep.
++    pub fn set_offline(&mut self, offline: bool) {
++        self.offline = offline;
++    }
++
++    /// The startup permit: spent the moment the app is ready to show
++    /// itself, which lets the bridge begin.
++    pub fn take_startup(&mut self) -> Option<tokio::sync::oneshot::Sender<()>> {
++        self.startup.take()
++    }
++
++    /// Asks the backend to quit.
++    pub fn request_shutdown(&mut self) {
++        let _ = self.commands.send(Command::Shutdown);
++    }
++
++    /// Stops the backend at once.
++    pub fn shutdown(&mut self) {
++        let _ = self.commands.send(Command::Shutdown);
++    }
++
++    /// The local loop quits on `Shutdown` without a reply, as the
++    /// desktop's thread join is: the browser tears the page down with
++    /// everything in it, so there is nothing to wait for.
++    pub fn wait_for_shutdown(&mut self, _deadline: Instant) -> bool {
++        true
++    }
++
++    /// Drains the event queue.
++    pub fn poll(&self) -> Vec<Event> {
++        let mut events = Vec::new();
++        while let Ok(event) = self.events.try_recv() {
++            events.push(event);
++        }
++        events
++    }
++
++    /// A backend that records commands for tests.
++    #[cfg(test)]
++    pub(crate) fn recording() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Command>) {
++        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let (_, events) = std::sync::mpsc::channel();
++        (
++            Self {
++                commands: tx,
++                events,
++                startup: None,
++                offline: false,
++            },
++            rx,
++        )
++    }
++
++    /// A backend that records commands for tests and takes an event feed.
++    #[cfg(test)]
++    pub(crate) fn recording_with_events() -> (
++        Self,
++        tokio::sync::mpsc::UnboundedReceiver<Command>,
++        std::sync::mpsc::Sender<Event>,
++    ) {
++        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let (event_tx, event_rx) = std::sync::mpsc::channel();
++        (
++            Self {
++                commands: tx,
++                events: event_rx,
++                startup: None,
++                offline: false,
++            },
++            rx,
++            event_tx,
++        )
++    }
++}
++
++/// The page's half of the worker bridge, or `None` when this thread is
++/// where the backend runs: no window (this IS the worker), no `Worker`
++/// constructor, or `?runtime=main` asking for the fallback.
++fn worker_bridge(waker: &Waker) -> Option<Backend> {
++    let window = web_sys::window()?;
++    if forced_main_thread() || !worker_constructor(&window) {
++        return None;
++    }
++    // A module worker: worker.js imports the bindings with an ES import,
++    // which a classic worker cannot parse.
++    let options = web_sys::WorkerOptions::new();
++    options.set_type(web_sys::WorkerType::Module);
++    let worker = web_sys::Worker::new_with_options("worker.js", &options).ok()?;
++    let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
++    let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
++
++    // Worker events become app events and repaint through the waker.
++    let wake = waker.clone();
++    let on_message = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
++        move |event: web_sys::MessageEvent| {
++            let Ok(text) = event.data().dyn_into::<js_sys::JsString>() else {
++                return;
++            };
++            let Ok(wire) = serde_json::from_str::<wire::WireEvent>(&String::from(text)) else {
++                return;
++            };
++            if event_tx.send(wire.into_event()).is_ok() {
++                wake.wake();
++            }
++        },
++    );
++    worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
++    on_message.forget();
++
++    // App commands become wire commands; the rest waits for the archive
++    // to give the worker its answers.
++    let forward = async move {
++        while let Some(command) = command_rx.recv().await {
++            let wire = match command {
++                Command::Reconnect => Some(wire::WireCommand::Reconnect),
++                Command::Unlink => Some(wire::WireCommand::Unlink),
++                Command::Shutdown => Some(wire::WireCommand::Shutdown),
++                _ => None,
++            };
++            if let Some(wire) = wire
++                && let Ok(text) = serde_json::to_string(&wire)
++            {
++                let _ = worker.post_message(&js_sys::JsString::from(text));
++            }
++        }
++    };
++    wasm_bindgen_futures::spawn_local(forward);
++
++    Some(Backend::bridge(command_tx, event_rx))
++}
++
++/// Whether the query string pins the backend to the window's thread.
++pub fn forced_main_thread() -> bool {
++    web_sys::window()
++        .and_then(|window| window.location().search().ok())
++        .map(|query| query.trim_start_matches('?') == "runtime=main")
++        .unwrap_or(false)
++}
++
++/// Whether this browser has the `Worker` constructor, which module
++/// workers ship with.
++fn worker_constructor(window: &web_sys::Window) -> bool {
++    let global: wasm_bindgen::JsValue = window.into();
++    js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("Worker"))
++        .map(|value| !value.is_undefined())
++        .unwrap_or(false)
++}
++
++/// The bridge loop: one Bot per account, link events out, link commands
++/// in. Everything else the archive would answer stays unanswered; the
++/// browser build has no archive.
++async fn run(
++    dirs: crate::paths::AccountDirs,
++    events: std::sync::mpsc::Sender<Event>,
++    commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
++    waker: Waker,
++) {
++    let status = |status: LinkStatus, events: &std::sync::mpsc::Sender<Event>, waker: &Waker| {
++        let _ = events.send(Event::Link(status));
++        waker.wake();
++    };
++
++    // The store is the protocol library's wasm build on the OPFS sahpool
++    // VFS: the pool's files survive a reload, so a linked device stays
++    // linked. Installing the VFS is a once-per-agent step (it owns the
++    // origin's sync-access-handle pool), and the sahpool asks for a
++    // dedicated worker, which is where this backend runs when the
++    // browser has one. On the main thread (`?runtime=main`, old
++    // browsers) or any non-secure context the install fails, and the
++    // store falls back to the in-memory database of an unlinked device.
++    static SAHPOOL: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
++    SAHPOOL
++        .get_or_init(|| async {
++            let config = sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default();
++            match sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::host::WasmOsCallback>(
++                &config, true,
++            )
++            .await
++            {
++                Ok(_) => log::info!("The OPFS sahpool VFS is installed"),
++                Err(error) => {
++                    log::warn!("No OPFS sahpool VFS: {error}; the device store is in memory")
++                }
++            }
++        })
++        .await;
++    // The sahpool maps plain file names to its pool; path-shaped URLs
++    // are a different VFS's spelling.
++    let session_db = dirs
++        .session_db()
++        .file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_else(|| "session.db".to_owned());
++    let store = match whatsapp_rust::store::SqliteStore::open(&session_db).await {
++        Ok(store) => store,
++        Err(error) => {
++            status(
++                LinkStatus::Failed(format!("Could not open the device store: {error}")),
++                &events,
++                &waker,
++            );
++            return;
++        }
++    };
++
++    let (wa_tx, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
++    struct UiEvents {
++        sender: tokio::sync::mpsc::UnboundedSender<whatsapp_rust::types::events::Event>,
++    }
++    impl whatsapp_rust::types::events::EventHandler for UiEvents {
++        fn handle_event(&self, event: std::sync::Arc<whatsapp_rust::types::events::Event>) {
++            let _ = self.sender.send((*event).clone());
++        }
++    }
++
++    let builder = whatsapp_rust::bot::Bot::builder()
++        .with_backend(store)
++        .with_transport_factory(crate::transport::WebTransportFactory::new())
++        .with_http_client(crate::wasm_support::FetchHttpClient)
++        .with_runtime(crate::wasm_support::WebRuntime)
++        .with_event_handler(UiEvents { sender: wa_tx });
++    let bot = match builder.build().await {
++        Ok(bot) => bot,
++        Err(error) => {
++            status(
++                LinkStatus::Failed(format!("Could not start WhatsApp: {error}")),
++                &events,
++                &waker,
++            );
++            return;
++        }
++    };
++    let handle = bot.spawn();
++    status(LinkStatus::Connecting, &events, &waker);
++
++    loop {
++        tokio::select! {
++            event = wa_rx.recv() => {
++                let Some(event) = event else { break };
++                match event {
++                    whatsapp_rust::types::events::Event::PairingQrCode(qr) => {
++                        // The prefix opens the phone camera at Linked
++                        // devices; the page's own camera scans it too.
++                        let qr = format!(
++                            "{}{}",
++                            whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX,
++                            qr.code
++                        );
++                        status(
++                            LinkStatus::Unlinked {
++                                qr: Some(qr),
++                                pair_code: None,
++                                pairing_phone: None,
++                            },
++                            &events,
++                            &waker,
++                        );
++                    }
++                    whatsapp_rust::types::events::Event::Connected(_) => {
++                        status(LinkStatus::Connected, &events, &waker);
++                    }
++                    whatsapp_rust::types::events::Event::Disconnected(reason) => {
++                        status(
++                            LinkStatus::Disconnected { reason: format!("{reason:?}") },
++                            &events,
++                            &waker,
++                        );
++                    }
++                    _ => {}
++                }
++            }
++            command = commands.recv() => {
++                match command {
++                    Some(Command::Shutdown) | None => {
++                        let _ = handle.shutdown().await;
++                        waker.wake();
++                        break;
++                    }
++                    Some(Command::Reconnect) => {
++                        handle.client().reconnect().await;
++                    }
++                    Some(Command::Unlink) => {
++                        // The logged-out event clears this side either
++                        // way; a phone that never confirmed may still
++                        // list the device.
++                        let _ = handle.client().logout().await;
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++}
++
++impl Backend {
++    /// A backend whose loop runs elsewhere (a worker): commands leave
++    /// through the sender, events arrive through the receiver. The
++    /// worker mode's page-side half; the worker itself calls
++    /// [`Backend::spawn`] and forwards over the same channel pair.
++    pub fn bridge(
++        commands: tokio::sync::mpsc::UnboundedSender<Command>,
++        events: std::sync::mpsc::Receiver<Event>,
++    ) -> Self {
++        Self {
++            commands,
++            events,
++            startup: None,
++            offline: false,
++        }
++    }
++}
++
++pub mod wire {
++    //! The worker wire: what crosses `postMessage` between the page and the
++    //! backend worker.
++    //!
++    //! The page and the worker are two instances of the same WebAssembly, but
++    //! `Command` and `Event` are the app's own types with its model inside, and
++    //! serializing all of them is a bigger change than the worker needs. The
++    //! wire carries what the backend produces today, the link states, QR
++    //! payload first of all, in plain shapes both sides map by hand, and
++    //! grows as the worker answers more.
++
++    use serde::{Deserialize, Serialize};
++
++    use super::{Event, LinkStatus};
++
++    /// A backend event, as it crosses the worker boundary.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    #[serde(tag = "type", rename_all = "snake_case")]
++    pub enum WireEvent {
++        /// The link state changed.
++        Link { state: WireLink },
++    }
++
++    /// A link state, in plain fields the page maps onto
++    /// [`LinkStatus`].
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    #[serde(tag = "state", rename_all = "snake_case")]
++    pub enum WireLink {
++        Starting,
++        /// Waiting for QR scanning or pairing-code acceptance.
++        Unlinked {
++            qr: Option<String>,
++            pair_code: Option<String>,
++            pairing_phone: Option<String>,
++        },
++        Connecting,
++        Connected,
++        /// Connection dropped and automatic reconnection is active.
++        Disconnected {
++            reason: String,
++        },
++        /// Device unlinked by the phone.
++        LoggedOut,
++        Failed {
++            error: String,
++        },
++    }
++
++    impl From<&LinkStatus> for WireLink {
++        fn from(status: &LinkStatus) -> Self {
++            match status {
++                LinkStatus::Starting => Self::Starting,
++                LinkStatus::Unlinked {
++                    qr,
++                    pair_code,
++                    pairing_phone,
++                } => Self::Unlinked {
++                    qr: qr.clone(),
++                    pair_code: pair_code.clone(),
++                    pairing_phone: pairing_phone.clone(),
++                },
++                LinkStatus::Connecting => Self::Connecting,
++                LinkStatus::Connected => Self::Connected,
++                LinkStatus::Disconnected { reason } => Self::Disconnected {
++                    reason: reason.clone(),
++                },
++                LinkStatus::LoggedOut => Self::LoggedOut,
++                LinkStatus::Failed(error) => Self::Failed {
++                    error: error.clone(),
++                },
++            }
++        }
++    }
++
++    impl From<WireLink> for LinkStatus {
++        fn from(link: WireLink) -> Self {
++            match link {
++                WireLink::Starting => Self::Starting,
++                WireLink::Unlinked {
++                    qr,
++                    pair_code,
++                    pairing_phone,
++                } => Self::Unlinked {
++                    qr,
++                    pair_code,
++                    pairing_phone,
++                },
++                WireLink::Connecting => Self::Connecting,
++                WireLink::Connected => Self::Connected,
++                WireLink::Disconnected { reason } => Self::Disconnected { reason },
++                WireLink::LoggedOut => Self::LoggedOut,
++                WireLink::Failed { error } => Self::Failed(error),
++            }
++        }
++    }
++
++    impl WireEvent {
++        /// Maps an app event onto the wire, or `None` when the wire does not
++        /// carry that kind yet.
++        pub fn from_event(event: &Event) -> Option<Self> {
++            match event {
++                Event::Link(state) => Some(Self::Link {
++                    state: state.into(),
++                }),
++                _ => None,
++            }
++        }
++
++        /// Maps the wire back onto an app event.
++        pub fn into_event(self) -> Event {
++            match self {
++                Self::Link { state } => Event::Link(state.into()),
++            }
++        }
++    }
++
++    /// A command from the page, as it crosses the worker boundary.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    #[serde(tag = "type", rename_all = "snake_case")]
++    pub enum WireCommand {
++        Reconnect,
++        Unlink,
++        Shutdown,
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 6be3414..f600bc2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -78,3 +78,8 @@ pub mod video;
+ pub mod video_rate;
+ pub mod voice;
+ pub mod wallpaper;
++/// The wasm host pieces the protocol library needs: a spawn-local
++/// runtime, a fetch HTTP client, the console logger and the shared
++/// lock helper.
++#[cfg(target_family = "wasm")]
++pub mod wasm_support;
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+new file mode 100644
+index 0000000..22e46cb
+--- /dev/null
++++ b/src/wasm_support.rs
+@@ -0,0 +1,171 @@
++//! The wasm host pieces the protocol library needs: a `Runtime` that
++//! spawns on the page's own event loop, and an `HttpClient` that fetches
++//! through the page's own network stack.
++//!
++//! The desktop host gives the library a multi-thread tokio runtime and
++//! ureq; the browser gives `spawn_local` and `fetch`, and CORS: WhatsApp's
++//! media hosts answer the web origin, which is what a browser client runs
++//! on. Redirects are answered, not followed, exactly as the trait asks,
++//! which the browser does with `redirect: "manual"`.
++//!
++//! A spawned future cannot be cancelled once the page has taken it, so
++//! the abort handle is a flag the future cooperates with where it checks;
++//! everything else (sleep, yields) is a promise the microtask queue runs.
++
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::Arc;
++use std::sync::Mutex;
++use std::sync::MutexGuard;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use async_trait::async_trait;
++use wasm_bindgen::JsCast as _;
++use whatsapp_rust::wacore::net::{HttpClient, HttpRequest, HttpResponse};
++use whatsapp_rust::wacore::runtime::{AbortHandle, Runtime};
++
++/// Locks a mutex the wasm twins share with tasks the page runs. A
++/// poisoned lock means a task panicked while holding it, so the state
++/// behind the mutex is broken; the page fails fast instead of continuing
++/// on it.
++pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex
++        .lock()
++        .expect("a task panicked while holding a shared lock")
++}
++
++/// The console logger the browser app installs: one line per record,
++/// level and target from the facade, routed to the matching console
++/// channel. Debug and trace stay off the console; the page's own devtools
++/// carry them when needed.
++struct ConsoleLogger;
++
++static CONSOLE_LOGGER: ConsoleLogger = ConsoleLogger;
++
++impl log::Log for ConsoleLogger {
++    fn enabled(&self, metadata: &log::Metadata) -> bool {
++        metadata.level() <= log::Level::Info
++    }
++
++    fn log(&self, record: &log::Record) {
++        if !self.enabled(record.metadata()) {
++            return;
++        }
++        let line = format!("{} [{}] {}", record.level(), record.target(), record.args());
++        match record.level() {
++            log::Level::Error => web_sys::console::error_1(&line.into()),
++            log::Level::Warn => web_sys::console::warn_1(&line.into()),
++            log::Level::Info => web_sys::console::info_1(&line.into()),
++            log::Level::Debug | log::Level::Trace => web_sys::console::log_1(&line.into()),
++        }
++    }
++
++    fn flush(&self) {}
++}
++
++/// Installs the console logger. The first install wins, so a second call
++/// (the worker role after the page's, for instance) changes nothing.
++pub fn install_logger() {
++    let _ = log::set_logger(&CONSOLE_LOGGER);
++    log::set_max_level(log::LevelFilter::Info);
++}
++
++/// The host of a browser backend: everything runs on the page's event
++/// loop, one task at a time, so the tight-loop yields ask for a step every
++/// item.
++pub struct WebRuntime;
++
++#[async_trait(?Send)]
++impl Runtime for WebRuntime {
++    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> AbortHandle {
++        // The page cannot cancel a future it has taken; the handle flags
++        // the request, and a future that cooperates stops at its next
++        // check. Everything the library spawns on wasm is built to.
++        let aborted = Arc::new(AtomicBool::new(false));
++        let stop = aborted.clone();
++        let task = async move {
++            futures_util::future::poll_fn(|cx| {
++                if stop.load(Ordering::Relaxed) {
++                    return std::task::Poll::Ready(());
++                }
++                // Every poll offers the queue a step, so one long task
++                // does not hold the page hostage between its awaits.
++                cx.waker().wake_by_ref();
++                std::task::Poll::Pending
++            })
++            .await;
++            future.await;
++        };
++        wasm_bindgen_futures::spawn_local(task);
++        AbortHandle::new(move || aborted.store(true, Ordering::Relaxed))
++    }
++
++    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()>>> {
++        let ms = duration.as_millis().min(u32::MAX as u128) as u32;
++        Box::pin(async move {
++            gloo_timers::future::TimeoutFuture::new(ms).await;
++        })
++    }
++
++    fn spawn_blocking(&self, f: Box<dyn FnOnce() + 'static>) -> Pin<Box<dyn Future<Output = ()>>> {
++        // There is no thread to block: the work runs inline, which is
++        // what the library's wasm build expects its hosts to do.
++        Box::pin(async move { f() })
++    }
++
++    fn yield_now(&self) -> Option<Pin<Box<dyn Future<Output = ()>>>> {
++        Some(Box::pin(async move {
++            let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(
++                &wasm_bindgen::JsValue::UNDEFINED,
++            ))
++            .await;
++        }))
++    }
++
++    fn yield_frequency(&self) -> u32 {
++        1
++    }
++}
++
++/// Fetches through the page: WhatsApp's CDN and media hosts answer the
++/// browser origin directly, and redirects come back as the 3xx the core
++/// wants to see instead of being followed.
++pub struct FetchHttpClient;
++
++#[async_trait(?Send)]
++impl HttpClient for FetchHttpClient {
++    async fn execute(&self, request: HttpRequest) -> anyhow::Result<HttpResponse> {
++        let init = web_sys::RequestInit::new();
++        init.set_method(&request.method);
++        if let Some(body) = &request.body {
++            init.set_body(&js_sys::Uint8Array::from(body.as_ref()));
++        }
++        // The core validates media origins itself; a followed redirect
++        // would hide one it has not validated.
++        init.set_redirect(web_sys::RequestRedirect::Manual);
++        let fetch_request = web_sys::Request::new_with_str_and_init(&request.url, &init)
++            .map_err(|error| anyhow::anyhow!("could not build the request: {error:?}"))?;
++        let headers = fetch_request.headers();
++        for (name, value) in &request.headers {
++            let _ = headers.set(name, value);
++        }
++        let window =
++            web_sys::window().ok_or_else(|| anyhow::anyhow!("no window to fetch through"))?;
++        let promise = window.fetch_with_request(&fetch_request);
++        let answer = wasm_bindgen_futures::JsFuture::from(promise)
++            .await
++            .map_err(|error| anyhow::anyhow!("the fetch failed: {error:?}"))?;
++        let response: web_sys::Response = answer
++            .dyn_into()
++            .map_err(|_| anyhow::anyhow!("the fetch answered something else"))?;
++        let status = response.status();
++        let body = match response.array_buffer() {
++            Ok(buffer) => match wasm_bindgen_futures::JsFuture::from(buffer).await {
++                Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
++                Err(_) => Vec::new(),
++            },
++            Err(_) => Vec::new(),
++        };
++        Ok(HttpResponse::new(status, body))
++    }
++}
+-- 
+2.39.5
+

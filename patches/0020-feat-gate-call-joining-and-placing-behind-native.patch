@@ -1,0 +1,641 @@
+From f24f584ad182992a9cf61781bd0bccac68621c79 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:40:55 +0000
+Subject: [PATCH 20/24] feat: gate call joining and placing behind native
+
+join_link and place_group tokio::spawn futures holding Arc<Client>,
+which is not Send on wasm. place and answer stay ungated: they drive
+client.voip() directly without spawning. The wasm twins answer a typed
+calls-unavailable error.
+---
+ src/calls.rs | 220 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 199 insertions(+), 21 deletions(-)
+
+diff --git a/src/calls.rs b/src/calls.rs
+index 1c7b3db..f7ec220 100644
+--- a/src/calls.rs
++++ b/src/calls.rs
+@@ -13,15 +13,21 @@
+ //! units decode back to `egui` images with the `openh264` decoder `crate::video` already uses.
+ //! Frames cross to the UI through [`VideoTick`]; no decode work happens on the UI thread.
+ 
++use crate::time::Instant;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+-use anyhow::{Context, Result, anyhow};
++#[cfg(not(target_family = "wasm"))]
++use anyhow::Context;
++use anyhow::{Result, anyhow};
++#[cfg(not(target_family = "wasm"))]
+ use egui::ColorImage;
+ 
+ use crate::model::CallDirection;
+-use crate::video_rate::{Cadence, Change as RateChange, FrameClock, RateControl, RateShare};
++#[cfg(not(target_family = "wasm"))]
++use crate::video_rate::{Cadence, FrameClock};
++use crate::video_rate::{Change as RateChange, RateControl, RateShare};
+ use whatsapp_rust::prelude::{Client, Jid};
+ use whatsapp_rust::types::call::{CallAction, IncomingCall};
+ use whatsapp_rust::types::group_call::{GroupCallParticipant, GroupCallUpdate};
+@@ -38,13 +44,17 @@ use whatsapp_rust::voip::{
+ /// a letterbox or squash it, and neither is what the camera saw. The budget is 720p because that is
+ /// what the peer's screen is: a smaller frame is scaled up twice (once by this side's bitrate and
+ /// again by the phone) and reads as the soft, blocky picture a 640 by 360 call is.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const CAPTURE_LONG_SIDE: usize = TOP_TIER.long_side;
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const CAPTURE_SHORT_SIDE: usize = TOP_TIER.short_side;
+ const TOP_TIER: crate::video_rate::Tier =
+     crate::video_rate::TIERS[crate::video_rate::TIERS.len() - 1];
+ /// The largest the corner preview may be, in the same orientation as the capture. The preview is a
+ /// thumbnail rather than the call, so it stays the size of one and costs nothing to draw.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const PREVIEW_LONG_SIDE: usize = 320;
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const PREVIEW_SHORT_SIDE: usize = 180;
+ /// The cadence the camera is asked for: what WhatsApp's own clients send at most. A camera that
+ /// grants fewer frames is used at what it gives; one that grants more is thinned to an even
+@@ -57,8 +67,10 @@ const VIDEO_TS_STRIDE: u32 = 90_000 / VIDEO_FPS;
+ /// unanswered call well within this, so a call still ringing past it lost its ending.
+ pub const RING_LIMIT: Duration = Duration::from_secs(120);
+ /// How often the decoder, while it waits for the peer's first keyframe, asks for one again.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const FIRST_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+ /// After a frame failed to reach the engine, how long before another keyframe is tried.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const RESYNC_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+ 
+ // ---------------------------------------------------------------------------
+@@ -408,6 +420,7 @@ pub fn default_camera(list: &DeviceList, camera: Option<String>) -> Option<Strin
+ }
+ 
+ /// The corner preview's size for a capture of `capture`, in the capture's own orientation.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn preview_size(capture: (usize, usize)) -> (usize, usize) {
+     let bounds = if capture.1 > capture.0 {
+         (PREVIEW_SHORT_SIDE, PREVIEW_LONG_SIDE)
+@@ -524,25 +537,31 @@ fn require_video(requested: bool, pipeline: bool) -> Result<()> {
+ #[derive(Clone, Debug)]
+ pub enum VideoTick {
+     /// Our own camera, for the corner preview.
+-    Local(Arc<ColorImage>),
++    Local(std::sync::Arc<egui::ColorImage>),
+     /// The peer's picture, on a one-to-one call.
+-    Remote(Arc<ColorImage>),
++    Remote(std::sync::Arc<egui::ColorImage>),
+     /// One member's picture on a group call, by the sender the media named, so the call screen
+     /// can put it on that member's tile.
+-    RemoteFrom { sender: Jid, image: Arc<ColorImage> },
++    RemoteFrom {
++        sender: Jid,
++        image: std::sync::Arc<egui::ColorImage>,
++    },
+     /// The peer's picture could not be decoded: the peer is asked for a keyframe.
+     Lost,
+ }
+ 
+ /// The most group members whose pictures are decoded at once. Each has a decoder of its own; a new
+ /// sender past the cap takes the place of the one that began first.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const MAX_REMOTE_STREAMS: usize = 16;
+ 
+ /// The largest a group member's picture is converted at, either way round.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TILE_PICTURE: (usize, usize) = (640, 360);
+ 
+ /// The size a group member's picture of `size` is converted at: its own, or smaller to fit
+ /// [`TILE_PICTURE`] at its own shape. Never larger than it came.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn tile_picture(size: (usize, usize)) -> (usize, usize) {
+     let (long, short) = (size.0.max(size.1), size.0.min(size.1));
+     if long <= TILE_PICTURE.0 && short <= TILE_PICTURE.1 {
+@@ -551,6 +570,7 @@ fn tile_picture(size: (usize, usize)) -> (usize, usize) {
+     crate::camera::fit_even(size, TILE_PICTURE)
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// One sender's picture being decoded.
+ struct RemoteStream {
+     decoder: openh264::decoder::Decoder,
+@@ -560,6 +580,7 @@ struct RemoteStream {
+     orientation: u8,
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// The camera side of the call: the camera module delivers YUV 4:2:0 at a fixed size, so the
+ /// encoder and the preview both have a known layout, and the frames the engine wants are complete
+ /// H.264 Annex-B access units led by an access-unit delimiter.
+@@ -582,10 +603,13 @@ struct CameraCapture {
+ /// The wait is what keeps a busy camera or an encoder that will not start from signaling a video
+ /// call with no outgoing picture. It covers macOS's permission prompt the first time a camera is
+ /// used, which the capture thread waits on.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const CAMERA_STARTUP: std::time::Duration = std::time::Duration::from_secs(20);
+ /// How long a stopping camera is waited for before its thread is left to finish on its own.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const CAMERA_RELEASE: std::time::Duration = std::time::Duration::from_secs(2);
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl CameraCapture {
+     /// Opens `device` (the first camera when `None`) on a thread of its own and waits until it
+     /// delivers, so a call never signals video it cannot send. Blocking: call it off the async loop.
+@@ -645,15 +669,18 @@ impl CameraCapture {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl Drop for CameraCapture {
+     fn drop(&mut self) {
+         self.stop();
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Clears a capture's running flag on the way out, including when the thread panics.
+ struct CaptureAlive(Arc<AtomicBool>);
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl Drop for CaptureAlive {
+     fn drop(&mut self) {
+         self.0.store(false, Ordering::Relaxed);
+@@ -694,9 +721,13 @@ impl VideoSink for RemoteVideoSink {
+ 
+ /// Everything the video direction owns, plus what a device change or camera toggle needs.
+ pub struct VideoPipeline {
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     ticks: async_channel::Sender<VideoTick>,
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     remote_tx: async_channel::Sender<VideoFrame>,
++    #[cfg(not(target_family = "wasm"))]
+     camera: Option<CameraCapture>,
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     device: Option<String>,
+     /// How much the camera sends, adapted to the peer's reports. It outlives a camera switch: the
+     /// path has not changed because the camera did.
+@@ -728,6 +759,7 @@ impl VideoPipeline {
+             .map_err(|error| anyhow!("the camera thread failed: {error}"))?
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     fn start_blocking(
+         device: Option<String>,
+         diag: Arc<crate::call_diag::CallVideo>,
+@@ -770,6 +802,15 @@ impl VideoPipeline {
+         ))
+     }
+ 
++    /// The browser has no camera pipeline yet; a video call cannot start.
++    #[cfg(target_family = "wasm")]
++    fn start_blocking(
++        _device: Option<String>,
++        _diag: Arc<crate::call_diag::CallVideo>,
++    ) -> Result<(Self, async_channel::Receiver<VideoTick>)> {
++        Err(anyhow!("Video is not available in the browser yet"))
++    }
++
+     /// The rate and picture the camera is sent at right now.
+     pub fn rate(&self) -> crate::video_rate::Setting {
+         self.rate.setting()
+@@ -819,6 +860,7 @@ impl VideoPipeline {
+     fn source(&self) -> LocalVideoSource {
+         let (empty_tx, empty) = async_channel::bounded::<Vec<u8>>(1);
+         drop(empty_tx);
++        #[cfg(not(target_family = "wasm"))]
+         let timed = match &self.camera {
+             Some(camera) => camera.timed.clone(),
+             // No camera running: a closed timestamped channel, so the feed simply sees no frames.
+@@ -828,6 +870,12 @@ impl VideoPipeline {
+                 closed
+             }
+         };
++        #[cfg(target_family = "wasm")]
++        let timed = {
++            let (unused, closed) = async_channel::bounded::<TimedVideoFrame>(1);
++            drop(unused);
++            closed
++        };
+         LocalVideoSource { timed, empty }
+     }
+ 
+@@ -837,6 +885,7 @@ impl VideoPipeline {
+         }
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     /// Releases the camera. A resume builds a new source, so nothing here is kept.
+     pub fn pause_camera(&mut self) {
+         if let Some(mut camera) = self.camera.take() {
+@@ -844,6 +893,11 @@ impl VideoPipeline {
+         }
+     }
+ 
++    /// Releases the camera. A resume builds a new source, so nothing here is kept.
++    #[cfg(target_family = "wasm")]
++    pub fn pause_camera(&mut self) {}
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Starts capturing from `device` again, reusing the frame channel the UI already drains.
+     /// Waits for the camera, so it runs on a blocking thread.
+     pub async fn resume_camera(&mut self, device: Option<String>) -> Result<()> {
+@@ -864,12 +918,29 @@ impl VideoPipeline {
+         Ok(())
+     }
+ 
++    /// Starts capturing from `device` again, reusing the frame channel the UI already drains.
++    /// Waits for the camera, so it runs on a blocking thread.
++    #[cfg(target_family = "wasm")]
++    pub async fn resume_camera(&mut self, device: Option<String>) -> Result<()> {
++        let _ = device;
++        Err(anyhow!("Video is not available in the browser yet"))
++    }
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Whether the camera is capturing right now. A capture thread that ended (an unplugged
+     /// camera, one another program took) reads as off, so the frame channel and the controls agree.
+     pub fn camera_running(&self) -> bool {
+         self.camera.as_ref().is_some_and(CameraCapture::running)
+     }
+ 
++    /// Whether the camera is capturing right now. A capture thread that ended (an unplugged
++    /// camera, one another program took) reads as off, so the frame channel and the controls agree.
++    #[cfg(target_family = "wasm")]
++    pub fn camera_running(&self) -> bool {
++        false
++    }
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Asks the encoder for a keyframe, which the engine needs whenever the peer's decoder has
+     /// lost track (a lost packet, a resumed camera).
+     pub fn force_keyframe(&self) {
+@@ -878,14 +949,25 @@ impl VideoPipeline {
+         }
+     }
+ 
++    /// Asks the encoder for a keyframe, which the engine needs whenever the peer's decoder has
++    /// lost track (a lost packet, a resumed camera).
++    #[cfg(target_family = "wasm")]
++    pub fn force_keyframe(&self) {}
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Ends the video direction: the capture thread stops and the device is released.
+     pub fn shutdown(&mut self) {
+         if let Some(mut camera) = self.camera.take() {
+             camera.stop();
+         }
+     }
++
++    /// Ends the video direction: the capture thread stops and the device is released.
++    #[cfg(target_family = "wasm")]
++    pub fn shutdown(&mut self) {}
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Captures from the camera, encodes each frame to an Annex-B access unit, and feeds the preview.
+ ///
+ /// Runs on its own thread: the platforms' capture objects are not all `Send`, the camera read is
+@@ -927,6 +1009,7 @@ fn capture(
+     source.stop();
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// What the camera thread reads between frames.
+ struct CaptureControls<'a> {
+     /// Cleared when the camera is no longer wanted.
+@@ -941,6 +1024,7 @@ struct CaptureControls<'a> {
+ 
+ /// How the camera's frames are being sent right now: at what size, how many of them, and how fast.
+ #[derive(Debug)]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ struct SendPlan {
+     /// The camera's own picture, within the capture budget.
+     full: (usize, usize),
+@@ -953,6 +1037,7 @@ struct SendPlan {
+     every: u32,
+ }
+ 
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ impl SendPlan {
+     fn new(full: (usize, usize), camera_fps: f64, setting: crate::video_rate::Setting) -> Self {
+         let tier = setting.tier();
+@@ -989,6 +1074,7 @@ impl SendPlan {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// The encoder for one step of picture size and frame rate, and the rate it runs at.
+ struct CameraEncoder {
+     encoder: openh264::encoder::Encoder,
+@@ -999,6 +1085,7 @@ struct CameraEncoder {
+     refused: bool,
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl CameraEncoder {
+     /// Built at the step's ceiling. openh264 takes its rate limit from the configuration when the
+     /// first frame initialises it, and a rate set later cannot pass that limit, so the wanted rate
+@@ -1046,8 +1133,10 @@ impl CameraEncoder {
+ /// limit it is what gets lost. Every two seconds took a large share of a call's rate, and the peer
+ /// asks for one whenever its decoder loses its reference (a real call's peer asked forty times in
+ /// four minutes), so the unasked ones are only a backstop.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const KEYFRAME_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// The H.264 encoder a call's camera feeds: Constrained Baseline, which is what WhatsApp's clients
+ /// decode, with a keyframe every [`KEYFRAME_EVERY`] so a peer that lost one recovers on its own.
+ ///
+@@ -1073,6 +1162,7 @@ fn video_encoder(
+     Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Moves a running encoder to `bitrate` without restarting it, so a rate change costs no keyframe.
+ /// `false` if openh264 refused.
+ fn set_encoder_bitrate(encoder: &mut openh264::encoder::Encoder, bitrate: u32) -> bool {
+@@ -1094,6 +1184,7 @@ fn set_encoder_bitrate(encoder: &mut openh264::encoder::Encoder, bitrate: u32) -
+     status == 0
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Reads frames from one camera until the call stops it, encoding and previewing the ones it sends.
+ ///
+ /// The camera is thinned to an even fraction of its own rate, every `n`th frame, so the frames
+@@ -1258,6 +1349,7 @@ fn capture_frames(
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// A camera frame as `openh264` wants it: three contiguous planes with no row padding.
+ struct Yuv420<'a> {
+     y: &'a [u8],
+@@ -1266,6 +1358,7 @@ struct Yuv420<'a> {
+     size: (usize, usize),
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl openh264::formats::YUVSource for Yuv420<'_> {
+     fn dimensions(&self) -> (usize, usize) {
+         self.size
+@@ -1288,6 +1381,7 @@ impl openh264::formats::YUVSource for Yuv420<'_> {
+     }
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Decodes the peer's access units into pictures for the UI.
+ ///
+ /// A decoder cannot start on a delta frame, so frames are skipped until the sink marks one as a
+@@ -1467,6 +1561,7 @@ fn log_rate_change(call_id: &str, change: RateChange) {
+ 
+ /// While the decoder waits for the peer's first keyframe, when to ask for one again.
+ #[derive(Debug, Default)]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ struct FirstKeyframe {
+     asked: Option<Instant>,
+ }
+@@ -1475,6 +1570,7 @@ impl FirstKeyframe {
+     /// A frame arrived that the decoder cannot start on: whether to ask the peer for a keyframe
+     /// now. The first time at once, then once a [`FIRST_KEYFRAME_RETRY`], since a request can be
+     /// lost on the way like anything else.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn ask(&mut self, now: Instant) -> bool {
+         if self
+             .asked
+@@ -1648,7 +1744,7 @@ pub struct Call {
+     began: i64,
+     /// When the call was made here, on the monotonic clock: how long a ring has lasted is measured
+     /// from it, so a change to the computer's clock never ends or prolongs one.
+-    rang: std::time::Instant,
++    rang: crate::time::Instant,
+     /// The roster of a group call; `None` for a one-to-one call.
+     group: Option<GroupRoster>,
+     /// The task joining a call link, until it has joined: hanging up stops it.
+@@ -1913,9 +2009,19 @@ impl Call {
+             None => builder.start().await,
+         };
+         let handle = match placed {
+-            Ok(handle) => Arc::new(handle),
++            Ok(handle) => handle,
+             Err(error) => return Err(anyhow!("WhatsApp refused the call: {error}")),
+         };
++        // The call handle is single-threaded on wasm; the Arc shares it
++        // with the tasks the page's one event loop runs.
++        #[cfg_attr(
++            target_family = "wasm",
++            expect(
++                clippy::arc_with_non_send_sync,
++                reason = "the handle is !Send on wasm and never leaves the single thread"
++            )
++        )]
++        let handle = Arc::new(handle);
+         // The destination is deliberately not logged: a call's chat id is the peer's phone
+         // number, and this log ships.
+         log::info!(
+@@ -1949,7 +2055,7 @@ impl Call {
+                     .is_some_and(VideoPipeline::camera_running),
+                 peer_video_request: None,
+                 began: crate::util::now(),
+-                rang: std::time::Instant::now(),
++                rang: crate::time::Instant::now(),
+                 video_pipe,
+                 remote_video: false,
+                 microphone,
+@@ -1997,12 +2103,13 @@ impl Call {
+             camera_wanted: false,
+             peer_video_request: None,
+             began: crate::util::now(),
+-            rang: std::time::Instant::now(),
++            rang: crate::time::Instant::now(),
+             group,
+             join_task: None,
+         }
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     /// Joins a call link: opens the devices as placing a call does, then hands the join to a task
+     /// of its own, since the call service may keep us in its waiting room for as long as it likes
+     /// and the worker must not wait with it. The task's answer arrives on `done`, and
+@@ -2080,7 +2187,7 @@ impl Call {
+                     .is_some_and(VideoPipeline::camera_running),
+                 peer_video_request: None,
+                 began: crate::util::now(),
+-                rang: std::time::Instant::now(),
++                rang: crate::time::Instant::now(),
+                 video_pipe,
+                 remote_video: false,
+                 microphone: None,
+@@ -2097,6 +2204,26 @@ impl Call {
+         ))
+     }
+ 
++    /// Joins a call link: opens the devices as placing a call does, then hands the join to a task
++    /// of its own, since the call service may keep us in its waiting room for as long as it likes
++    /// and the worker must not wait with it. The task's answer arrives on `done`, and
++    /// [`Call::link_joined`] applies it. Until then the call reads as connecting.
++    #[allow(clippy::too_many_arguments)]
++    #[cfg(target_family = "wasm")]
++    pub async fn join_link(
++        client: &Arc<Client>,
++        generation: u64,
++        token: String,
++        video: bool,
++        camera: Option<String>,
++        cancel: &AtomicBool,
++        done: async_channel::Sender<std::result::Result<CallHandle, String>>,
++    ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
++        let _ = (client, generation, token, video, camera, cancel, done);
++        Err(anyhow!("Calls are not available in the browser yet"))
++    }
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Starts a call in a group, as WhatsApp's own clients do when the group's call button is
+     /// pressed: bound to the group, ringing its current members (`group_call_by_id`). `video`
+     /// starts it as a video call. The devices open as placing a 1:1 call does, then the offer goes
+@@ -2194,7 +2321,7 @@ impl Call {
+                     .is_some_and(VideoPipeline::camera_running),
+                 peer_video_request: None,
+                 began: crate::util::now(),
+-                rang: std::time::Instant::now(),
++                rang: crate::time::Instant::now(),
+                 video_pipe,
+                 remote_video: false,
+                 microphone: None,
+@@ -2211,6 +2338,27 @@ impl Call {
+         ))
+     }
+ 
++    /// Starts a call in a group, as WhatsApp's own clients do when the group's call button is
++    /// pressed: bound to the group, ringing its current members (`group_call_by_id`). `video`
++    /// starts it as a video call. The devices open as placing a 1:1 call does, then the offer goes
++    /// out on a task of its own, since the library waits for the call service's answer and the
++    /// relay before it hands the call back. That answer arrives on `done`, and
++    /// [`Call::group_started`] applies it. Until then the call reads as calling.
++    #[allow(clippy::too_many_arguments)]
++    #[cfg(target_family = "wasm")]
++    pub async fn place_group(
++        client: &Arc<Client>,
++        generation: u64,
++        chat: String,
++        video: bool,
++        camera: Option<String>,
++        cancel: &AtomicBool,
++        done: async_channel::Sender<std::result::Result<CallHandle, GroupRefusal>>,
++    ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
++        let _ = (client, generation, chat, video, camera, cancel, done);
++        Err(anyhow!("Calls are not available in the browser yet"))
++    }
++
+     /// Applies the call service's answer to a group call we started: the call is out, with the
+     /// roster it rang, or it was refused.
+     pub fn group_started(
+@@ -2230,7 +2378,17 @@ impl Call {
+                 {
+                     roster.apply(update);
+                 }
+-                self.handle = Some(Arc::new(handle));
++                // The call handle is single-threaded on wasm; the Arc
++                // shares it with the tasks the page's one event loop runs.
++                #[cfg_attr(
++                    target_family = "wasm",
++                    expect(
++                        clippy::arc_with_non_send_sync,
++                        reason = "the handle is !Send on wasm and never leaves the single thread"
++                    )
++                )]
++                let shared = Arc::new(handle);
++                self.handle = Some(shared);
+                 log::info!(
+                     "[CALL] group call started call_id={} listed={}",
+                     self.call_id,
+@@ -2283,7 +2441,17 @@ impl Call {
+                 {
+                     roster.apply(update);
+                 }
+-                self.handle = Some(Arc::new(handle));
++                // The call handle is single-threaded on wasm; the Arc
++                // shares it with the tasks the page's one event loop runs.
++                #[cfg_attr(
++                    target_family = "wasm",
++                    expect(
++                        clippy::arc_with_non_send_sync,
++                        reason = "the handle is !Send on wasm and never leaves the single thread"
++                    )
++                )]
++                let shared = Arc::new(handle);
++                self.handle = Some(shared);
+                 log::info!("[CALL] joined a call link call_id={}", self.call_id);
+                 self.phase = CallPhase::Accepted;
+                 self.became_active().or_else(|| Some(self.update()))
+@@ -2320,7 +2488,7 @@ impl Call {
+             camera_wanted: false,
+             peer_video_request: None,
+             began: crate::util::now(),
+-            rang: std::time::Instant::now(),
++            rang: crate::time::Instant::now(),
+             group: None,
+             join_task: None,
+         }
+@@ -2576,9 +2744,19 @@ impl Call {
+             None => builder.start().await,
+         };
+         let handle = match accepted {
+-            Ok(handle) => Arc::new(handle),
++            Ok(handle) => handle,
+             Err(error) => return Err(anyhow!("WhatsApp refused the answer: {error}")),
+         };
++        // The call handle is single-threaded on wasm; the Arc shares it
++        // with the tasks the page's one event loop runs.
++        #[cfg_attr(
++            target_family = "wasm",
++            expect(
++                clippy::arc_with_non_send_sync,
++                reason = "the handle is !Send on wasm and never leaves the single thread"
++            )
++        )]
++        let handle = Arc::new(handle);
+         log::info!("[CALL] accepted call_id={}", handle.call_id());
+         self.call_id = handle.call_id().to_owned();
+         self.handle = Some(handle);
+@@ -3169,7 +3347,7 @@ impl Call {
+ 
+     /// Whether a call ringing here has rung longer than [`RING_LIMIT`]: the stanza that ended it
+     /// never arrived, lost to a dropped connection or a missed event, and it is over all the same.
+-    pub fn ring_lapsed(&self, now: std::time::Instant) -> bool {
++    pub fn ring_lapsed(&self, now: crate::time::Instant) -> bool {
+         self.phase == CallPhase::Incoming && now.saturating_duration_since(self.rang) > RING_LIMIT
+     }
+ 
+@@ -3703,7 +3881,7 @@ mod tests {
+             .expect("the microphone channel survived the changes")
+             .expect("the frames are still coming");
+         // Only the rebind opened a device: the camera change never touches the audio at all.
+-        let started = std::time::Instant::now();
++        let started = crate::time::Instant::now();
+         while speaker.opened_count() < 2 && started.elapsed() < std::time::Duration::from_secs(5) {
+             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+         }
+@@ -3885,8 +4063,8 @@ mod tests {
+     /// rebind it asked for has had a chance to happen. Returns as soon as the answer is yes, and
+     /// leaves the last answer for the caller to assert on.
+     async fn until(mut ready: impl FnMut() -> bool) -> bool {
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+-        while std::time::Instant::now() < deadline {
++        let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(5);
++        while crate::time::Instant::now() < deadline {
+             if ready() {
+                 return true;
+             }
+@@ -4758,7 +4936,7 @@ mod tests {
+             camera_wanted: false,
+             peer_video_request: None,
+             began: crate::util::now(),
+-            rang: std::time::Instant::now(),
++            rang: crate::time::Instant::now(),
+             group: None,
+             join_task: None,
+         }
+-- 
+2.39.5
+

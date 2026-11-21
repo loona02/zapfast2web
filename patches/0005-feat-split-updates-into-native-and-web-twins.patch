@@ -1,0 +1,300 @@
+From 2824bdd7dd4afa1440f4477aad2e47c3e7063169 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:37:02 +0000
+Subject: [PATCH 05/24] feat: split updates into native and web twins
+
+Self-update replaces a binary the browser sandbox never sees; the page
+is always the latest deployed one. The web twin keeps the Release and
+DownloadState types the UI renders (they come from the same API check)
+and answers unsupported for the update actions.
+---
+ src/updates.rs        |  63 ++++----------------
+ src/updates/native.rs |  61 +++++++++++++++++++
+ src/updates/web.rs    | 132 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 205 insertions(+), 51 deletions(-)
+ create mode 100644 src/updates/native.rs
+ create mode 100644 src/updates/web.rs
+
+diff --git a/src/updates.rs b/src/updates.rs
+index b6367d9..eb39957 100644
+--- a/src/updates.rs
++++ b/src/updates.rs
+@@ -4,58 +4,19 @@
+ //! downloads and verifies the update against the publisher signature, and
+ //! hands it to a helper that installs it and rolls back if it does not start.
+ //! ZapFast keeps its names, its key, its proxy and its interface.
++//!
++//! The browser has no updater: the page reloads into whatever the server
++//! ships. `web` keeps the same API surface so the UI code compiles, and every
++//! operation answers "unsupported".
+ 
+-pub use fastframe_update::{
+-    CHECK_INTERVAL, DownloadState, Installation, Kind, Prepared, Release, Source, Unsupported,
+-    Updater,
+-};
+-use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
+-
+-/// ZapFast's releases and the names its installations have had.
+-pub const CONFIG: UpdateConfig = UpdateConfig {
+-    // Cask and bundle names from before the rename. This also accepts
+-    // fastsapp-* marker files and `fastsapp <version>` answers, which no
+-    // release produces.
+-    legacy_names: &["fastsapp"],
+-    macos: MacConfig {
+-        bundle_ids: &["me.paolino.fastsapp"],
+-        executable_names: &[],
+-        legacy_bundle_names: &["FastsApp.app"],
+-    },
+-    publisher_key: Some(include_str!("../assets/update-public-key.hex")),
+-    // The next release key, backed up outside GitHub. Releases stay signed
+-    // with the current key until installs trust this one too.
+-    additional_publisher_keys: &[include_str!("../assets/update-public-key-next.hex")],
+-    ..UpdateConfig::new(
+-        "crmne/zapfast",
+-        "ZapFast",
+-        "zapfast",
+-        env!("CARGO_PKG_VERSION"),
+-    )
+-};
+-
+-/// An updater on the proxy-aware reqwest client.
+-pub fn updater() -> anyhow::Result<Updater> {
+-    let mut builder = reqwest::blocking::Client::builder();
+-    if let Some(proxy) = crate::proxy::reqwest_proxy() {
+-        builder = builder.proxy(proxy);
+-    }
+-    Ok(Updater::new(CONFIG, ReqwestTransport::new(builder)?))
+-}
++#[cfg(not(target_family = "wasm"))]
++mod native;
+ 
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
++#[cfg(not(target_family = "wasm"))]
++pub use native::*;
+ 
+-    #[test]
+-    fn update_config_is_valid() {
+-        CONFIG.validate().unwrap();
+-        assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
+-        assert_eq!(CONFIG.slug, "zapfast");
+-    }
++#[cfg(target_family = "wasm")]
++mod web;
+ 
+-    #[test]
+-    fn the_updater_starts_on_github() {
+-        assert!(updater().unwrap().source().is_github());
+-    }
+-}
++#[cfg(target_family = "wasm")]
++pub use web::*;
+diff --git a/src/updates/native.rs b/src/updates/native.rs
+new file mode 100644
+index 0000000..f45599a
+--- /dev/null
++++ b/src/updates/native.rs
+@@ -0,0 +1,61 @@
++//! Self-update from GitHub releases, through fastframe-update.
++//!
++//! The crate checks for a newer release, refuses package-managed copies,
++//! downloads and verifies the update against the publisher signature, and
++//! hands it to a helper that installs it and rolls back if it does not start.
++//! ZapFast keeps its names, its key, its proxy and its interface.
++
++pub use fastframe_update::{
++    CHECK_INTERVAL, DownloadState, Installation, Kind, Prepared, Release, Source, Unsupported,
++    Updater,
++};
++use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
++
++/// ZapFast's releases and the names its installations have had.
++pub const CONFIG: UpdateConfig = UpdateConfig {
++    // Cask and bundle names from before the rename. This also accepts
++    // fastsapp-* marker files and `fastsapp <version>` answers, which no
++    // release produces.
++    legacy_names: &["fastsapp"],
++    macos: MacConfig {
++        bundle_ids: &["me.paolino.fastsapp"],
++        executable_names: &[],
++        legacy_bundle_names: &["FastsApp.app"],
++    },
++    publisher_key: Some(include_str!("../../assets/update-public-key.hex")),
++    // The next release key, backed up outside GitHub. Releases stay signed
++    // with the current key until installs trust this one too.
++    additional_publisher_keys: &[include_str!("../../assets/update-public-key-next.hex")],
++    ..UpdateConfig::new(
++        "crmne/zapfast",
++        "ZapFast",
++        "zapfast",
++        env!("CARGO_PKG_VERSION"),
++    )
++};
++
++/// An updater on the proxy-aware reqwest client.
++pub fn updater() -> anyhow::Result<Updater> {
++    let mut builder = reqwest::blocking::Client::builder();
++    if let Some(proxy) = crate::proxy::reqwest_proxy() {
++        builder = builder.proxy(proxy);
++    }
++    Ok(Updater::new(CONFIG, ReqwestTransport::new(builder)?))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn update_config_is_valid() {
++        CONFIG.validate().unwrap();
++        assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
++        assert_eq!(CONFIG.slug, "zapfast");
++    }
++
++    #[test]
++    fn the_updater_starts_on_github() {
++        assert!(updater().unwrap().source().is_github());
++    }
++}
+diff --git a/src/updates/web.rs b/src/updates/web.rs
+new file mode 100644
+index 0000000..391e06a
+--- /dev/null
++++ b/src/updates/web.rs
+@@ -0,0 +1,132 @@
++//! Browser update stub: a page cannot install anything.
++//!
++//! The types mirror fastframe-update's public surface one for one, so the
++//! settings screen and the worker commands compile unchanged. Every operation
++//! that would reach the network or the filesystem returns an error or a
++//! no-op, and the UI shows nothing to download.
++
++use std::path::PathBuf;
++
++/// How often the check would run; the browser never schedules one.
++pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::MAX;
++
++/// A release as the listing would show it. Only `version` and `url` are ever
++/// read by the UI.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Release {
++    pub version: String,
++    pub url: String,
++    pub published_at: Option<String>,
++}
++
++/// Where a download would come from. The browser has no mirror fallback.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Source {
++    GitHub,
++}
++
++impl Source {
++    pub fn github() -> Self {
++        Self::GitHub
++    }
++
++    pub fn is_github(&self) -> bool {
++        matches!(self, Self::GitHub)
++    }
++}
++
++/// How the running copy was installed; a page is none of these.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Kind {
++    Portable,
++    MacBundle,
++}
++
++/// The running installation. A page has no executable on disk.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Installation {
++    pub executable: PathBuf,
++    pub kind: Kind,
++}
++
++/// A verified update waiting for a restart; never produced in the browser.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Prepared {
++    pub(crate) version: String,
++}
++
++impl Prepared {
++    pub fn version(&self) -> &str {
++        &self.version
++    }
++}
++
++/// The download's progress, as the UI tracks it.
++#[derive(Debug, Clone, Default, PartialEq)]
++pub enum DownloadState {
++    #[default]
++    Idle,
++    Downloading {
++        received: u64,
++        total: u64,
++    },
++    Ready(Box<Prepared>),
++    Installing,
++    Failed(String),
++}
++
++/// Why the updater refuses to run here.
++#[derive(Debug, Clone, Copy)]
++pub struct Unsupported;
++
++impl std::fmt::Display for Unsupported {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("Updates are not supported in the browser")
++    }
++}
++
++impl std::error::Error for Unsupported {}
++
++/// The updater. Built, but every operation on it fails.
++#[derive(Debug, Clone, Copy)]
++pub struct Updater;
++
++impl Updater {
++    pub fn installation(&self) -> Result<Installation, Unsupported> {
++        Err(Unsupported)
++    }
++
++    pub fn with_source(self, _source: Source) -> Self {
++        self
++    }
++
++    pub fn download(
++        self,
++        _release: &Release,
++        _progress: impl FnMut(u64, u64),
++    ) -> Result<Prepared, anyhow::Error> {
++        Err(Unsupported.into())
++    }
++
++    pub fn handoff(
++        self,
++        _prepared: Prepared,
++        _arguments: Vec<String>,
++    ) -> Result<(), anyhow::Error> {
++        Err(Unsupported.into())
++    }
++
++    pub fn check(self) -> Result<Option<Release>, anyhow::Error> {
++        Ok(None)
++    }
++
++    pub fn source(&self) -> Source {
++        Source::GitHub
++    }
++}
++
++/// There is no updater to build in the browser; the worker's commands get
++/// the error back through the same channel.
++pub fn updater() -> anyhow::Result<Updater> {
++    Ok(Updater)
++}
+-- 
+2.39.5
+

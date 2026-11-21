@@ -1,0 +1,525 @@
+From 7c9dd03ee0aefbede9b76e118e4add5046163d76 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:41:49 +0000
+Subject: [PATCH 23/24] feat: account and settings model on wasm
+
+The account's save path and the settings' WindowGeometry move off
+desktop-only types; the account-1 migration save is desktop-only (the
+fs stub would answer Unsupported). save_to writes through crate::file's
+Writer, which is the platform storage on wasm.
+---
+ src/account.rs  |   6 +-
+ src/main.rs     |  15 +++--
+ src/paths.rs    |  67 ++++++++++++++++----
+ src/settings.rs | 163 +++++++++++++++++++++++++++++++++++++++---------
+ 4 files changed, 201 insertions(+), 50 deletions(-)
+
+diff --git a/src/account.rs b/src/account.rs
+index a2f5f1c..4a7b7ae 100644
+--- a/src/account.rs
++++ b/src/account.rs
+@@ -4,10 +4,10 @@
+ //! active account through `App`'s `Deref`. Each account has its own backend
+ //! thread, archive, and folders.
+ 
++use crate::time::Instant;
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+ use std::path::PathBuf;
+-use std::time::Instant;
+ 
+ use crate::app::{AttachmentDraft, ComposerMention, Conversation};
+ use crate::backend::{Backend, LinkStatus, Waker};
+@@ -54,7 +54,7 @@ pub struct Account {
+     pub storage_token: u64,
+     /// Whether the media cache is being emptied.
+     pub storage_clearing: bool,
+-    pub chat_export: Option<(u64, crate::archive::chat_export::Counts)>,
++    pub chat_export: Option<(u64, crate::archive_types::Counts)>,
+     pub(crate) chat_export_sequence: u64,
+     pub(crate) chat_export_allowed_sent: Option<bool>,
+     pub(crate) attachment_drafts: HashMap<ChatId, AttachmentDraft>,
+@@ -367,7 +367,7 @@ impl Account {
+     }
+ 
+     /// Hands the account's settings to the app's file writer.
+-    pub fn save_settings(&mut self, files: &fastframe_file::Writer) {
++    pub fn save_settings(&mut self, files: &crate::file::Writer) {
+         self.settings_dirty = false;
+         if let Err(error) = self.settings.save_to(files, &self.dirs.settings_file()) {
+             log::warn!("could not save account settings: {error}");
+diff --git a/src/main.rs b/src/main.rs
+index 3a30cb5..b783427 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -403,7 +403,7 @@ fn run() -> eframe::Result<()> {
+     #[cfg(feature = "demo")]
+     let shot = cli.demo_shot.clone().map(|path| Shot {
+         path,
+-        due: std::time::Instant::now() + std::time::Duration::from_millis(cli.demo_shot_delay),
++        due: crate::time::Instant::now() + std::time::Duration::from_millis(cli.demo_shot_delay),
+         asked: false,
+     });
+     #[cfg(feature = "demo")]
+@@ -449,7 +449,12 @@ fn run() -> eframe::Result<()> {
+             let geometry = if demo_persistence.is_some() {
+                 fastframe_shell::window::Geometry::default()
+             } else {
+-                lease.peek(|app: &app::App| app.settings.window_geometry())
++                let remembered = lease.peek(|app: &app::App| app.settings.window_geometry());
++                fastframe_shell::window::Geometry {
++                    size: remembered.size,
++                    position: remembered.position,
++                    maximized: remembered.maximized,
++                }
+             };
+             #[cfg(feature = "demo")]
+             let shot = shot.clone();
+@@ -685,7 +690,7 @@ struct Shell {
+ #[derive(Clone)]
+ struct Shot {
+     path: std::path::PathBuf,
+-    due: std::time::Instant,
++    due: crate::time::Instant,
+     asked: bool,
+ }
+ 
+@@ -696,7 +701,7 @@ impl Shell {
+             return;
+         };
+         ctx.request_repaint();
+-        if !shot.asked && std::time::Instant::now() >= shot.due {
++        if !shot.asked && crate::time::Instant::now() >= shot.due {
+             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+             shot.asked = true;
+         }
+@@ -798,7 +803,7 @@ impl Shell {
+                 &zapfast::notify::badge_description(count, app.locale),
+             )
+         {
+-            ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
++            ctx.request_repaint_after(at.saturating_duration_since(crate::time::Instant::now()));
+         }
+         // The chat header is 60 points and zooms; the linking screen keeps
+         // AppKit's own 28-point strip.
+diff --git a/src/paths.rs b/src/paths.rs
+index 10c1f01..f4d6ab1 100644
+--- a/src/paths.rs
++++ b/src/paths.rs
+@@ -5,6 +5,7 @@
+ 
+ use std::path::{Path, PathBuf};
+ 
++#[cfg(not(target_family = "wasm"))]
+ use directories::ProjectDirs;
+ 
+ use crate::model::AccountId;
+@@ -19,6 +20,7 @@ pub struct AppDirs {
+ }
+ 
+ impl AppDirs {
++    #[cfg(not(target_family = "wasm"))]
+     pub fn discover() -> Self {
+         match Self::of("zapfast") {
+             Some(dirs) => dirs,
+@@ -34,7 +36,22 @@ impl AppDirs {
+         }
+     }
+ 
++    /// The browser's storage: a fixed layout the page maps onto its own
++    /// slots, so nothing depends on a working directory the page does
++    /// not have.
++    #[cfg(target_family = "wasm")]
++    pub fn discover() -> Self {
++        let root = std::path::PathBuf::from("/zapfast");
++        Self {
++            config: root.join("config"),
++            state: root.join("state"),
++            cache: root.join("cache"),
++            runtime: root.join("run"),
++        }
++    }
++
+     /// Standard platform directories for the app.
++    #[cfg(not(target_family = "wasm"))]
+     fn of(name: &str) -> Option<Self> {
+         let project = ProjectDirs::from("me", "paolino", name)?;
+         let state = project
+@@ -49,6 +66,7 @@ impl AppDirs {
+         })
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     /// Adopts earlier names, newest first, without replacing existing data.
+     /// Call only after acquiring the instance guard, and never for demo runs.
+     pub fn adopt_previous_names(&self) -> std::io::Result<()> {
+@@ -64,7 +82,13 @@ impl AppDirs {
+         }
+         Ok(())
+     }
++    /// The browser has no earlier desktop names to adopt.
++    #[cfg(target_family = "wasm")]
++    pub fn adopt_previous_names(&self) -> std::io::Result<()> {
++        Ok(())
++    }
+ 
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn adopt(&self, old: &Self) -> std::io::Result<()> {
+         for (from, to) in [
+             (&old.config, &self.config),
+@@ -134,8 +158,16 @@ impl AppDirs {
+     /// as they are and the account folder is the one used.
+     pub fn adopt_single_account(&self) -> std::io::Result<()> {
+         self.adopt_single_account_with(|from, to| {
+-            crate::archive::copy_archive_key(from, to)
+-                .map_err(|error| std::io::Error::other(format!("{error:#}")))
++            #[cfg(not(target_family = "wasm"))]
++            {
++                crate::archive::copy_archive_key(from, to)
++                    .map_err(|error| std::io::Error::other(format!("{error:#}")))
++            }
++            #[cfg(target_family = "wasm")]
++            {
++                let _ = (from, to);
++                Ok(())
++            }
+         })
+     }
+ 
+@@ -313,18 +345,28 @@ pub struct AccountDirs {
+ 
+ impl AccountDirs {
+     pub fn ensure(&self) -> std::io::Result<()> {
+-        for dir in [&self.state, &self.cache] {
+-            let mut builder = std::fs::DirBuilder::new();
+-            builder.recursive(true);
+-            #[cfg(unix)]
+-            {
+-                use std::os::unix::fs::DirBuilderExt;
+-                builder.mode(0o700);
++        // The browser has no directory creation: paths name storage slots
++        // the page backs with OPFS and localStorage.
++        #[cfg(target_family = "wasm")]
++        {
++            let _ = (&self.state, &self.cache);
++            Ok(())
++        }
++        #[cfg(not(target_family = "wasm"))]
++        {
++            for dir in [&self.state, &self.cache] {
++                let mut builder = std::fs::DirBuilder::new();
++                builder.recursive(true);
++                #[cfg(unix)]
++                {
++                    use std::os::unix::fs::DirBuilderExt;
++                    builder.mode(0o700);
++                }
++                builder.create(dir)?;
++                restrict_directory(dir)?;
+             }
+-            builder.create(dir)?;
+-            restrict_directory(dir)?;
++            Ok(())
+         }
+-        Ok(())
+     }
+ 
+     /// whatsapp-rust device identity. Deleting this database unlinks the account.
+@@ -397,6 +439,7 @@ fn restrict_directory(_path: &Path) -> std::io::Result<()> {
+ /// `$XDG_RUNTIME_DIR` where there is one. Elsewhere the directory sits
+ /// beside the state directory rather than inside it, because the state
+ /// directory must not exist before an earlier name's data is adopted.
++#[cfg(not(target_family = "wasm"))]
+ fn runtime_dir(project: &ProjectDirs, state: &Path) -> PathBuf {
+     // Flatpak gives each sandbox a private runtime directory and shares only
+     // this one between instances of the app.
+diff --git a/src/settings.rs b/src/settings.rs
+index 9565e7a..cc7b0d1 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -534,7 +534,7 @@ pub struct Settings {
+     /// How long ZapFast may go unused before the app lock locks it.
+     pub app_lock_after: AutoLock,
+     /// Last window width in logical pixels (points at zoom 1), remembered
+-    /// across restarts; see [`fastframe_shell::window::Geometry`]. `None`
++    /// across restarts; see [`WindowGeometry`]. `None`
+     /// uses the default size.
+     pub window_width: Option<f32>,
+     /// Last window height in logical pixels. See [`Self::window_width`].
+@@ -623,6 +623,100 @@ pub const BUILT_IN_GIPHY_KEY: Option<&str> = match option_env!("ZAPFAST_GIPHY_KE
+     _ => option_env!("FASTSAPP_GIPHY_KEY"),
+ };
+ 
++/// The remembered window geometry for the next window: its size and
++/// position, each only when both values are there, and whether it was
++/// maximized. The browser stores it the same way; only the desktop hands it
++/// to the windowing system.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct WindowGeometry {
++    pub size: Option<[f32; 2]>,
++    pub position: Option<[f32; 2]>,
++    pub maximized: bool,
++}
++
++/// The farthest a remembered side may be; beyond it the value is corrupt.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
++const MAX_SIZE: f32 = 16_384.0;
++/// The farthest a remembered position may be from the origin, in either
++/// direction. Beyond it the value is corrupt, not a display to the side.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
++const MAX_COORDINATE: f32 = 32_768.0;
++/// Changes smaller than this are the window manager settling by a fraction
++/// of a pixel, not a resize or a move, and are not worth saving.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
++const SETTLING: f32 = 0.5;
++
++#[cfg(not(target_family = "wasm"))]
++impl WindowGeometry {
++    /// Folds the window's current state in, and returns whether anything
++    /// changed, so the app saves its settings only then.
++    ///
++    /// A minimized or full-screen window is skipped: neither is a geometry
++    /// to open the next window with. A maximized one only sets
++    /// [`maximized`](Self::maximized), keeping the normal size and position.
++    /// Where the platform gives no position (Wayland), the size is still
++    /// taken and the last position kept. egui reads macOS's maximized state
++    /// only when the window is created (emilk/egui#3494), so there it is
++    /// left as it was, and a window zoomed to fill the screen is remembered
++    /// at that size.
++    pub fn remember(&mut self, ctx: &egui::Context) -> bool {
++        let zoom = ctx.zoom_factor();
++        let (inner, outer, maximized, fullscreen, minimized) = ctx.input(|input| {
++            let viewport = input.viewport().clone();
++            (
++                viewport.inner_rect.or(input.raw.screen_rect),
++                viewport.outer_rect,
++                viewport.maximized,
++                viewport.fullscreen,
++                viewport.minimized,
++            )
++        });
++        if minimized == Some(true) || fullscreen == Some(true) {
++            return false;
++        }
++        let mut changed = false;
++        if !cfg!(target_os = "macos")
++            && let Some(maximized) = maximized
++        {
++            changed = self.maximized != maximized;
++            self.maximized = maximized;
++            if maximized {
++                return changed;
++            }
++        }
++        let size = inner.map(|rect| rect.size() * zoom);
++        if let Some(size) = size.filter(|&size| {
++            [size.x, size.y]
++                .iter()
++                .all(|&side| side.is_finite() && side > 0.0 && side <= MAX_SIZE)
++        }) && self.size.is_none_or(|last| {
++            (last[0] - size.x).abs() > SETTLING || (last[1] - size.y).abs() > SETTLING
++        }) {
++            self.size = Some([size.x, size.y]);
++            changed = true;
++        }
++        // `ViewportBuilder::with_position` takes the outer frame's top-left
++        // corner, except on macOS, where it is the content's.
++        let (first, second) = if cfg!(target_os = "macos") {
++            (inner, outer)
++        } else {
++            (outer, inner)
++        };
++        let position = first.or(second).map(|rect| rect.min * zoom);
++        if let Some(position) = position.filter(|&position| {
++            [position.x, position.y]
++                .iter()
++                .all(|&coordinate| coordinate.is_finite() && coordinate.abs() <= MAX_COORDINATE)
++        }) && self.position.is_none_or(|last| {
++            (last[0] - position.x).abs() > SETTLING || (last[1] - position.y).abs() > SETTLING
++        }) {
++            self.position = Some([position.x, position.y]);
++            changed = true;
++        }
++        changed
++    }
++}
++
+ impl Settings {
+     pub fn wallpaper_color_for(&self, dark: bool) -> WallpaperColor {
+         if dark {
+@@ -662,8 +756,8 @@ impl Settings {
+ 
+     /// The remembered window geometry for the next window. A size or
+     /// position counts only when both of its values are there.
+-    pub fn window_geometry(&self) -> fastframe_shell::window::Geometry {
+-        fastframe_shell::window::Geometry {
++    pub fn window_geometry(&self) -> WindowGeometry {
++        WindowGeometry {
+             size: self
+                 .window_width
+                 .zip(self.window_height)
+@@ -674,14 +768,14 @@ impl Settings {
+     }
+ 
+     /// Stores the window geometry in the settings' own fields.
+-    pub fn set_window_geometry(&mut self, geometry: fastframe_shell::window::Geometry) {
++    pub fn set_window_geometry(&mut self, geometry: WindowGeometry) {
+         (self.window_width, self.window_height) = geometry.size.map(|[w, h]| (w, h)).unzip();
+         (self.window_x, self.window_y) = geometry.position.map(|[x, y]| (x, y)).unzip();
+         self.window_maximized = geometry.maximized;
+     }
+ 
+     pub fn load(path: &Path) -> Self {
+-        match std::fs::read_to_string(path) {
++        match read_text(path) {
+             Ok(contents) => match serde_json::from_str::<Self>(&contents) {
+                 Ok(mut settings) => {
+                     settings.migrate();
+@@ -711,12 +805,12 @@ impl Settings {
+     /// Waits for the disk, so never on the thread that draws the window:
+     /// there, [`Self::save_to`].
+     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+-        fastframe_file::write(path, self.contents()?)
++        crate::file::write(path, self.contents()?)
+     }
+ 
+     /// Hands the settings file to `files`, which replaces it off this thread.
+-    pub fn save_to(&self, files: &fastframe_file::Writer, path: &Path) -> std::io::Result<()> {
+-        files.write(path, self.contents()?, fastframe_file::Access::Default);
++    pub fn save_to(&self, files: &crate::file::Writer, path: &Path) -> std::io::Result<()> {
++        files.write(path, self.contents()?, crate::file::Access::Default);
+         Ok(())
+     }
+ 
+@@ -881,7 +975,7 @@ impl AccountSettings {
+     }
+ 
+     pub fn load(path: &Path) -> Self {
+-        match std::fs::read_to_string(path) {
++        match read_text(path) {
+             Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|error| {
+                 log::warn!("account settings are unreadable, using the defaults: {error}");
+                 Self::default()
+@@ -894,13 +988,13 @@ impl AccountSettings {
+     /// window's thread is running (the first account's migration).
+     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+         let contents = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+-        fastframe_file::write(path, contents)
++        crate::file::write(path, contents)
+     }
+ 
+     /// Hands the file to `files`, which replaces it off this thread.
+-    pub fn save_to(&self, files: &fastframe_file::Writer, path: &Path) -> std::io::Result<()> {
++    pub fn save_to(&self, files: &crate::file::Writer, path: &Path) -> std::io::Result<()> {
+         let contents = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+-        files.write(path, contents, fastframe_file::Access::Default);
++        files.write(path, contents, crate::file::Access::Default);
+         Ok(())
+     }
+ }
+@@ -925,9 +1019,15 @@ impl Default for AccountRoster {
+ 
+ impl AccountRoster {
+     pub fn load(path: &Path) -> std::io::Result<Self> {
+-        let mut roster = match std::fs::read_to_string(path) {
++        let mut roster = match read_text(path) {
+             Ok(contents) => serde_json::from_str(&contents).map_err(std::io::Error::other)?,
+             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
++            // The browser's storage answers Unsupported when the origin
++            // offered none: the roster has not been stored yet, same as a
++            // missing file.
++            #[cfg(target_family = "wasm")]
++            Err(_) => Self::default(),
++            #[cfg(not(target_family = "wasm"))]
+             Err(error) => return Err(error),
+         };
+         roster.sanitize();
+@@ -954,9 +1054,9 @@ impl AccountRoster {
+     }
+ 
+     /// Hands the file to `files`, which replaces it off this thread.
+-    pub fn save_to(&self, files: &fastframe_file::Writer, path: &Path) -> std::io::Result<()> {
++    pub fn save_to(&self, files: &crate::file::Writer, path: &Path) -> std::io::Result<()> {
+         let contents = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+-        files.write(path, contents, fastframe_file::Access::Default);
++        files.write(path, contents, crate::file::Access::Default);
+         Ok(())
+     }
+ 
+@@ -969,6 +1069,18 @@ impl AccountRoster {
+     }
+ }
+ 
++/// Reads a settings-shaped file the way this build stores them.
++#[cfg(not(target_family = "wasm"))]
++fn read_text(path: &Path) -> std::io::Result<String> {
++    std::fs::read_to_string(path)
++}
++
++/// Reads a settings-shaped file the way this build stores them.
++#[cfg(target_family = "wasm")]
++fn read_text(path: &Path) -> std::io::Result<String> {
++    crate::file::read_to_string(path)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -1099,32 +1211,23 @@ mod tests {
+         // Files written before the window was remembered open with the
+         // default size.
+         let settings = Settings::default();
+-        assert_eq!(
+-            settings.window_geometry(),
+-            fastframe_shell::window::Geometry::default()
+-        );
++        assert_eq!(settings.window_geometry(), WindowGeometry::default());
+         let older: Settings = serde_json::from_str(r#"{"zoom":1.25}"#).unwrap();
+-        assert_eq!(
+-            older.window_geometry(),
+-            fastframe_shell::window::Geometry::default()
+-        );
++        assert_eq!(older.window_geometry(), WindowGeometry::default());
+         // Half a size or position is no size or position.
+         let half = Settings {
+             window_width: Some(1280.0),
+             window_x: Some(100.0),
+             ..Settings::default()
+         };
+-        assert_eq!(
+-            half.window_geometry(),
+-            fastframe_shell::window::Geometry::default()
+-        );
++        assert_eq!(half.window_geometry(), WindowGeometry::default());
+     }
+ 
+     /// The geometry fastframe-shell remembers lands in the settings' own
+     /// fields and comes back from a saved file unchanged.
+     #[test]
+     fn the_window_geometry_round_trips_through_the_settings_file() {
+-        let geometry = fastframe_shell::window::Geometry {
++        let geometry = WindowGeometry {
+             size: Some([1280.0, 800.0]),
+             position: Some([100.0, 50.0]),
+             maximized: true,
+@@ -1152,7 +1255,7 @@ mod tests {
+         assert_eq!(loaded.window_geometry(), geometry);
+ 
+         // Without a position (Wayland) none is stored.
+-        remembered.set_window_geometry(fastframe_shell::window::Geometry {
++        remembered.set_window_geometry(WindowGeometry {
+             position: None,
+             ..geometry
+         });
+@@ -1327,7 +1430,7 @@ mod tests {
+     #[test]
+     fn saves_through_the_writer_land_after_a_flush() {
+         let dir = tempfile::tempdir().unwrap();
+-        let files = fastframe_file::Writer::new();
++        let files = crate::file::Writer::new();
+         let settings = Settings {
+             theme: ThemeChoice::Messages,
+             check_for_updates: false,
+-- 
+2.39.5
+

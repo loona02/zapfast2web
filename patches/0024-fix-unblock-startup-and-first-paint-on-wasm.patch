@@ -1,0 +1,274 @@
+From 38a264a651aa1d72d0b20230955957df6d37403b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:42:09 +0000
+Subject: [PATCH 24/24] fix: unblock startup and first paint on wasm
+
+wasm32-unknown-unknown has no system clock and no installed fonts, so
+every startup path that read the time or scanned fontconfig panicked.
+jiff already gains js through the Cargo split; here the font paths
+follow: no system fallbacks and always Inter as the primary face on
+wasm (fastframe-fonts scans fontconfig and reads the clock), and the
+colour emoji plugin stays desktop-only (its font load reads the clock
+inside frame 1's paint). The release build serves and paints: the
+welcome screen draws, zero panics.
+---
+ src/backend/picture_edit.rs |  9 ++++++
+ src/blocking.rs             |  2 ++
+ src/emoji.rs                | 22 +++++++++++---
+ src/theme.rs                | 58 +++++++++++++++++++++++++++++++++----
+ 4 files changed, 81 insertions(+), 10 deletions(-)
+
+diff --git a/src/backend/picture_edit.rs b/src/backend/picture_edit.rs
+index 194c9bc..74dbbae 100644
+--- a/src/backend/picture_edit.rs
++++ b/src/backend/picture_edit.rs
+@@ -8,10 +8,12 @@ use crate::model::{PictureCrop, PictureSource};
+ 
+ /// Quality of an opaque picture written back. The send path passes a JPEG
+ /// through untouched, so this is the only lossy step for one.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const QUALITY: u8 = 92;
+ 
+ /// A cropped picture, encoded, with the extension its format goes by.
+ #[derive(Debug)]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub struct Edited {
+     pub bytes: Vec<u8>,
+     pub extension: &'static str,
+@@ -21,6 +23,7 @@ pub struct Edited {
+ pub(crate) const PREVIEW_SIDE: usize = 1024;
+ 
+ /// Resize pasted pixels on a blocking worker, premultiplying transparent colours first.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub(crate) fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<egui::ColorImage> {
+     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+     if width == 0 || height == 0 {
+@@ -49,6 +52,7 @@ pub(crate) fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<egui::
+ }
+ 
+ /// A picture's size, read without keeping its pixels.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub fn inspect(bytes: &[u8]) -> Result<(u32, u32), String> {
+     let picture = image::load_from_memory(bytes)
+         .map_err(|error| format!("This picture could not be read: {error}"))?;
+@@ -57,6 +61,7 @@ pub fn inspect(bytes: &[u8]) -> Result<(u32, u32), String> {
+ 
+ /// The picture turned by whole quarter turns clockwise, then cropped. The
+ /// crop is measured in the turned picture, which is what the editor showed.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub fn edit(bytes: &[u8], crop: PictureCrop, turns: u8) -> Result<Edited, String> {
+     let picture = image::load_from_memory(bytes)
+         .map_err(|error| format!("This picture could not be read: {error}"))?
+@@ -65,6 +70,7 @@ pub fn edit(bytes: &[u8], crop: PictureCrop, turns: u8) -> Result<Edited, String
+ }
+ 
+ /// The same for a pasted picture, which has no file to read back.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub fn edit_pasted(
+     rgba: &[u8],
+     width: u32,
+@@ -80,6 +86,7 @@ pub fn edit_pasted(
+ /// Turns and crops a staged picture, writes the result in `dir` beside the
+ /// other media, and answers with the file it wrote. The name comes from the
+ /// picture's own bytes, so the same crop of the same picture is written once.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ pub fn write(
+     source: &PictureSource,
+     width: u32,
+@@ -102,6 +109,7 @@ pub fn write(
+ }
+ 
+ /// Turns the picture, keeps the region, and writes it out.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn turned_and_cropped(
+     picture: image::RgbaImage,
+     crop: PictureCrop,
+@@ -122,6 +130,7 @@ fn turned_and_cropped(
+ 
+ /// Writes the picture as a PNG when any of it is see-through, so the crop
+ /// keeps its transparency, and as a JPEG otherwise.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn encode(picture: &image::RgbaImage) -> Result<Edited, String> {
+     use image::ImageEncoder;
+     let (width, height) = picture.dimensions();
+diff --git a/src/blocking.rs b/src/blocking.rs
+index 04bf0a8..9ea69eb 100644
+--- a/src/blocking.rs
++++ b/src/blocking.rs
+@@ -58,6 +58,7 @@ impl Blocklist {
+ 
+     /// A click may reach the worker before the UI sees an in-flight read.
+     /// Supersede that read rather than silently losing the requested change.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     pub(crate) fn begin_change(&mut self) -> Option<u64> {
+         if self.ids.is_none() || self.pending {
+             return None;
+@@ -68,6 +69,7 @@ impl Blocklist {
+     }
+ 
+     /// Discard older tasks while retaining the last confirmed list.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     pub(crate) fn invalidate(&mut self) {
+         self.generation = self.generation.wrapping_add(1);
+         self.loading = false;
+diff --git a/src/emoji.rs b/src/emoji.rs
+index 7a27ec9..4159df5 100644
+--- a/src/emoji.rs
++++ b/src/emoji.rs
+@@ -16,6 +16,7 @@ use egui::{Pos2, Rect, TextFormat};
+ pub use fastframe_emoji::{PLACEHOLDER, only_emoji};
+ 
+ /// Noto Color Emoji, behind the platform's font.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const BUNDLED: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+ 
+ /// The newest emoji version the bundled font draws in full (Noto Color
+@@ -45,10 +46,23 @@ pub fn lookup(text: &str) -> Option<&'static emojis::Emoji> {
+ fn setup() {
+     static ONCE: std::sync::Once = std::sync::Once::new();
+     ONCE.call_once(|| {
+-        fastframe_emoji::EmojiSetup::default()
+-            .bundled(BUNDLED)
+-            .synchronous(cfg!(any(test, feature = "demo")))
+-            .install();
++        // Finding the fonts reads the clock, which the wasm target does not
++        // implement, and the browser has no system emoji font to find. The
++        // plugin runs with no sources: text is left to the interface fonts,
++        // with no colour emoji.
++        #[cfg(target_family = "wasm")]
++        {
++            fastframe_emoji::EmojiSetup::default()
++                .system(false)
++                .install();
++        }
++        #[cfg(not(target_family = "wasm"))]
++        {
++            fastframe_emoji::EmojiSetup::default()
++                .bundled(BUNDLED)
++                .synchronous(cfg!(any(test, feature = "demo")))
++                .install();
++        }
+     });
+ }
+ 
+diff --git a/src/theme.rs b/src/theme.rs
+index d51b5a5..156a77d 100644
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -661,7 +661,8 @@ pub fn install(ctx: &egui::Context) {
+     // Served by a loader that never forgets them, so `reduce_texture_memory`
+     // below cannot leave an icon drawn at two sizes without bytes.
+     fastframe_icons::install::<Icon>(ctx);
+-    // The drawn caption buttons' fallback glyphs.
++    // The drawn caption buttons' fallback glyphs. The browser draws none.
++    #[cfg(not(target_family = "wasm"))]
+     fastframe_titlebar::install(ctx);
+     // Drop the raw bytes and the decoded pixels once a texture is on the GPU.
+     // egui keeps all three copies of every image otherwise, and only ever
+@@ -789,7 +790,18 @@ fn primary_font() -> fastframe_fonts::Primary {
+     if cfg!(test) || INTER.load(std::sync::atomic::Ordering::Acquire) {
+         fastframe_fonts::Primary::Inter
+     } else {
+-        fastframe_fonts::Primary::System
++        // The browser has no system-ui face to look for: the probe reads the
++        // clock, which the wasm target does not implement, and no fontconfig
++        // runs there anyway. Inter is the interface; a system face choice
++        // maps to it.
++        #[cfg(target_family = "wasm")]
++        {
++            fastframe_fonts::Primary::Inter
++        }
++        #[cfg(not(target_family = "wasm"))]
++        {
++            fastframe_fonts::Primary::System
++        }
+     }
+ }
+ 
+@@ -799,9 +811,13 @@ fn primary_font() -> fastframe_fonts::Primary {
+ /// the [`tabular`] timers.
+ fn install_fonts(ctx: &egui::Context) {
+     let primary = primary_font();
+-    let mut fonts = fastframe_fonts::FontSetup::default()
+-        .primary(primary)
+-        .definitions();
++    let setup = fastframe_fonts::FontSetup::default().primary(primary);
++    // The browser has no system fonts to fall back on: the scan reads the
++    // clock, which the wasm target does not implement. Inter covers the
++    // interface, with no script fallbacks.
++    #[cfg(target_family = "wasm")]
++    let setup = setup.system_fallbacks(false);
++    let mut fonts = setup.definitions();
+     add_tabular(&mut fonts);
+     text_rendering().apply_to(&mut fonts);
+     ctx.set_fonts(fonts);
+@@ -1508,6 +1524,7 @@ pub fn preview_macos(ctx: &egui::Context) {
+     ctx.data_mut(|data| data.insert_temp(egui::Id::new("macos-preview"), true));
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// Horizontal clearance for the window's buttons at the left of its top
+ /// edge: the traffic lights on macOS, which do not scale with UI zoom, or the
+ /// caption buttons ZapFast draws where the desktop puts them on the left.
+@@ -1523,6 +1540,12 @@ pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
+     }
+ }
+ 
++/// The browser has no traffic lights inset.
++#[cfg(target_family = "wasm")]
++pub fn traffic_light_inset(_ctx: &egui::Context) -> f32 {
++    0.0
++}
++
+ /// Whether ZapFast draws the window's title bar itself: on Windows and
+ /// Linux when Settings > Appearance > Custom title bar is on
+ /// (fastframe-titlebar), or in a layout test's preview of it.
+@@ -1535,7 +1558,14 @@ pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
+         return true;
+     }
+     let _ = ctx;
+-    fastframe_titlebar::enabled()
++    #[cfg(not(target_family = "wasm"))]
++    {
++        fastframe_titlebar::enabled()
++    }
++    #[cfg(target_family = "wasm")]
++    {
++        false
++    }
+ }
+ 
+ /// Whether the headers run to the window's top edge and share it with the
+@@ -1545,6 +1575,7 @@ pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
+     macos_chrome(ctx) || drawn_titlebar(ctx)
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// The room the caption buttons ZapFast draws take at each end of the top
+ /// edge, beside a header [`TOP_BAR_HEIGHT`] tall. Zero on macOS (the traffic
+ /// lights are [`traffic_light_inset`]), under the desktop's own title bar,
+@@ -1567,6 +1598,21 @@ pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
+     fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT)
+ }
+ 
++/// The room caption buttons take: the shared shape, so callers compile on
++/// every target.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Footprint {
++    pub left: f32,
++    pub right: f32,
++    pub height: f32,
++}
++
++/// The browser draws no caption buttons, so nothing is reserved.
++#[cfg(target_family = "wasm")]
++pub fn caption_footprint(_ctx: &egui::Context) -> Footprint {
++    Footprint::default()
++}
++
+ #[cfg(any(test, feature = "demo"))]
+ fn titlebar_preview_id() -> egui::Id {
+     egui::Id::new("titlebar-preview")
+-- 
+2.39.5
+

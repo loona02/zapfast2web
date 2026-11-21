@@ -1,0 +1,1009 @@
+From 2f62be29f62340edd892a426c62761433faf946e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Sat, 21 Nov 2026 23:41:30 +0000
+Subject: [PATCH 22/24] feat: wire the app to the platform twins on wasm
+
+The App struct's fields name the twin modules (files, video, updates,
+notify, tray-less options); on wasm the same fields hold the web twins.
+Tray, dock, power, compositor raise and clipboard-file paths are cfg'd
+out; the canvas is the only surface. The WindowGeometry type moves
+into Settings so the browser stores it the same way, and the roster
+treats any read error as absent on wasm (the fs stub reports
+Unsupported, not NotFound). AccountDirs::ensure succeeds without
+directories on wasm; the paths name the browser's storage slots.
+
+A voice recording the browser is still decoding waits in a queue the
+audio tick polls: MediaRecorder decodes a take asynchronously, so the
+send fires when the outcome lands instead of from the desktop's
+joined finish, and quick successive sends queue rather than drop each
+other's takes.
+---
+ src/app.rs | 399 +++++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 345 insertions(+), 54 deletions(-)
+
+diff --git a/src/app.rs b/src/app.rs
+index 9521d93..ef77e82 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -3,9 +3,10 @@
+ //! Views queue [`Action`]s while drawing. The app applies them after the frame
+ //! and processes backend events.
+ 
++use crate::time::Instant;
+ use std::collections::{HashMap, HashSet};
+ use std::path::PathBuf;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use crate::account::Account;
+ use crate::audio::{Player, Recorder};
+@@ -33,6 +34,19 @@ fn download_notice(error: String) -> String {
+     }
+ }
+ 
++/// Forgets the removed archive's key: a no-op where there is no keyring.
++fn forget_the_archive_key(identity: &str) -> Result<(), String> {
++    #[cfg(not(target_family = "wasm"))]
++    {
++        crate::archive::forget_archive_key(identity).map_err(|error| format!("{error:#}"))
++    }
++    #[cfg(target_family = "wasm")]
++    {
++        let _ = identity;
++        Ok(())
++    }
++}
++
+ /// Initial and incremental message-page size.
+ pub const PAGE: usize = 60;
+ /// Minimum delay between phone history requests.
+@@ -452,7 +466,9 @@ pub struct App {
+     pub settings: Settings,
+     /// Writes settings and the account roster on a thread of its own, so
+     /// a save never stalls the window; flushed at exit and before a suspend.
+-    pub files: fastframe_file::Writer,
++    /// The browser writes through its own storage wrapper instead.
++    #[cfg(not(target_family = "wasm"))]
++    pub files: crate::file::Writer,
+     /// Reads through the current window's native clipboard when available.
+     clipboard_reader: ClipboardReader,
+     /// Resolved interface language, from the setting or the system locale.
+@@ -666,6 +682,11 @@ pub struct App {
+     voice_wanted: Option<(ChatId, String, Instant)>,
+     /// Active voice recorder.
+     pub recording: Option<Recorder>,
++    /// Recorders the browser is still decoding a take for, each with the
++    /// chat the take sends to; the samples arrive asynchronously and
++    /// `tick_audio` dispatches them.
++    #[cfg(target_family = "wasm")]
++    decoding_voice: Vec<(ChatId, Recorder)>,
+     /// A voice message the worker refused, kept with its chat so it can be
+     /// sent again from that chat or discarded.
+     pub(crate) unsent_voice: Option<(ChatId, Vec<f32>)>,
+@@ -911,24 +932,30 @@ pub struct App {
+     login_item: crate::autostart::LoginItem,
+     /// Cross-thread window repaint handle.
+     waker: Waker,
++    #[cfg(not(target_family = "wasm"))]
+     tray: Option<fastframe_tray::Tray>,
+     /// Whether this run may have a tray item at all (`AppOptions::tray`).
+     tray_allowed: bool,
+     /// The tray item could not be made while the setting wants one.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     tray_failed: bool,
+     /// Dock clicks on macOS, which bring a closed window back with or without
+     /// a menu-bar item. `None` elsewhere, and in tests and demos.
++    #[cfg(not(target_family = "wasm"))]
+     dock: Option<fastframe_tray::Dock>,
+     /// The unread level the tray icon shows (`util::tray_badge_level`).
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     tray_badge: u32,
+     /// A new window asks for the focus with its first frame.
+     wants_focus: bool,
+     /// When the wheel last switched account.
+     account_wheeled: Option<Instant>,
+     /// When the panel's light or dark style was last read.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     tray_colour_checked: Option<Instant>,
+     /// Sleep and wake as the system reports them. Tests and demo runs get a
+     /// fixed one that reads nothing from the machine.
++    #[cfg(not(target_family = "wasm"))]
+     power: fastframe_power::Power,
+     /// The desktop portal's light or dark preference, which winit does not
+     /// report on Linux. Tests and demo runs read none.
+@@ -944,6 +971,7 @@ pub struct App {
+     test_raised: bool,
+     /// Whether the tray menu offers "Lock ZapFast": whether an app lock
+     /// password was set when it last changed.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     tray_lockable: bool,
+     /// Whether the app is running without a window.
+     pub window_hidden: bool,
+@@ -1219,6 +1247,7 @@ fn wayland_session() -> bool {
+ 
+ /// The app outlives its window: closing it with "keep running" on hides
+ /// ZapFast, and the tray, a notification or another launch brings it back.
++#[cfg(not(target_family = "wasm"))]
+ impl fastframe_shell::Resident for App {
+     fn closed(&self) -> fastframe_shell::Closed {
+         if self.quit_requested {
+@@ -1281,28 +1310,36 @@ fn cycled(active: usize, len: usize, step: i8) -> Option<usize> {
+ }
+ 
+ /// How long a hidden start waits for a panel to show the tray item.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_WAIT: Duration = Duration::from_secs(30);
+ 
+ /// How long quitting waits for the accounts' runtimes to finish their
+ /// work and disconnect.
+ const QUIT_WAIT: Duration = Duration::from_secs(10);
+ 
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_SHOW: &str = "show";
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_LOCK: &str = "lock";
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_QUIT: &str = "quit";
+ 
+ /// Whether the tray's `Event::Show` is a click on the tray icon, which should
+ /// toggle the window as Linux's left click does. Windows only: on macOS it is
+ /// a Dock click, which only ever shows it.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_CLICK_TOGGLES: bool = cfg!(windows);
+ /// Pressing the Windows tray icon takes the focus from the window before the
+ /// release reports the click, so a window that lost it this recently counts
+ /// as in front.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_FOCUS_GRACE: Duration = Duration::from_millis(600);
+ /// Windows reports each release of a double-click, one on either side of a
+ /// new window: the second one must not undo the first.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_DOUBLE_CLICK: Duration = Duration::from_millis(500);
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// What a tray click asks for: a left click on Linux, or the menu's first
+ /// entry, toggles the window, and a left click on Windows does through
+ /// [`App::tray_click`]; a Dock click on macOS shows it. Clicking the macOS
+@@ -1319,6 +1356,7 @@ fn tray_action(event: fastframe_tray::Event, window_hidden: bool) -> Option<Acti
+     })
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// The tray item: ZapFast's icon, and a menu to show or hide the window,
+ /// to lock it while an app lock password is set, and to quit. The title and
+ /// the menu never name a chat, so they are safe while locked.
+@@ -1347,6 +1385,7 @@ fn tray_config(lockable: bool) -> fastframe_tray::Config {
+ /// Whether the tray item should be made now. Turning the setting off leaves
+ /// an item already made until the next start: fastframe-tray removes one only
+ /// on Windows, and an item dropped elsewhere stays with a dead menu.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn wants_tray_item(allowed: bool, keep_running: bool, exists: bool) -> bool {
+     allowed && keep_running && !exists
+ }
+@@ -1360,8 +1399,10 @@ fn closing_keeps_running(dock: bool, tray_shown: bool, keep_running: bool) -> bo
+ }
+ 
+ /// How often the panel's light or dark style is read again.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ const TRAY_COLOUR_EVERY: Duration = Duration::from_secs(3);
+ 
++#[cfg(not(target_family = "wasm"))]
+ /// The tray icon's colour on a panel that is dark or light. An unknown panel
+ /// keeps the app's own full-colour icon, which reads on either; so does the
+ /// macOS menu bar, where it is the template the bar recolours.
+@@ -1433,9 +1474,12 @@ impl App {
+         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
+         app.pauses_media = true;
+         app.call_tones = crate::call_tones::Tones::new(true);
+-        app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
+-            "zapfast",
+-        )));
++        #[cfg(not(target_family = "wasm"))]
++        {
++            app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
++                "zapfast",
++            )));
++        }
+         app.custom_themes
+             .enable_desktop_themes(crate::theme::DESKTOP_THEMES);
+         app.load_custom_themes();
+@@ -1446,8 +1490,11 @@ impl App {
+             .name("text-rendering".into())
+             .spawn(move || crate::theme::follow_text_rendering(move || text_waker.wake()))
+             .ok();
+-        let power_waker = waker.clone();
+-        app.power = fastframe_power::Power::spawn(move || power_waker.wake());
++        #[cfg(not(target_family = "wasm"))]
++        {
++            let power_waker = waker.clone();
++            app.power = fastframe_power::Power::spawn(move || power_waker.wake());
++        }
+         #[cfg(target_os = "linux")]
+         {
+             let appearance_waker = waker.clone();
+@@ -1457,7 +1504,8 @@ impl App {
+         }
+         app.tray_allowed = options.tray;
+         app.spawn_tray_if_wanted();
+-        if cfg!(target_os = "macos") && options.tray {
++        #[cfg(all(target_os = "macos", not(target_family = "wasm")))]
++        if options.tray {
+             let dock_waker = waker.clone();
+             app.dock = Some(fastframe_tray::Dock::spawn(move || dock_waker.wake()));
+         }
+@@ -1480,7 +1528,12 @@ impl App {
+         }
+         let login_waker = waker.clone();
+         app.login_item.read(move || login_waker.wake());
++        #[cfg(not(target_family = "wasm"))]
+         let _ = app.roster.save_to(&app.files, &app.dirs.accounts_file());
++        #[cfg(target_family = "wasm")]
++        let _ = app
++            .roster
++            .save_to(&crate::file::Writer::new(), &app.dirs.accounts_file());
+         Ok(app)
+     }
+ 
+@@ -1512,6 +1565,7 @@ impl App {
+         self.hide_intent = true;
+         // No window will attach the tray, which makes the macOS item; make
+         // it now without bringing ZapFast forward.
++        #[cfg(not(target_family = "wasm"))]
+         if let Some(tray) = &mut self.tray {
+             tray.create_item();
+         }
+@@ -1570,8 +1624,14 @@ impl App {
+             locale,
+             settings_dirty: false,
+             last_settings_save: Instant::now(),
+-            files: fastframe_file::Writer::new(),
++            #[cfg(not(target_family = "wasm"))]
++            files: crate::file::Writer::new(),
++            #[cfg(not(target_family = "wasm"))]
+             clipboard_reader: ClipboardReader::default(),
++            #[cfg(target_family = "wasm")]
++            clipboard_reader: ClipboardReader,
++            #[cfg(target_family = "wasm")]
++            decoding_voice: Vec::new(),
+             roster,
+             accounts,
+             active,
+@@ -1780,14 +1840,17 @@ impl App {
+             start_with_system: None,
+             login_item: Default::default(),
+             waker,
++            #[cfg(not(target_family = "wasm"))]
+             tray: None,
+             tray_allowed: false,
+             tray_failed: false,
++            #[cfg(not(target_family = "wasm"))]
+             dock: None,
+             tray_badge: 0,
+             wants_focus: false,
+             account_wheeled: None,
+             tray_colour_checked: None,
++            #[cfg(not(target_family = "wasm"))]
+             power: fastframe_power::Power::fixed(Default::default()),
+             #[cfg(target_os = "linux")]
+             system_appearance: None,
+@@ -1868,9 +1931,17 @@ impl App {
+             .iter()
+             .map(|account| account.id.0.clone())
+             .collect();
++        #[cfg(not(target_family = "wasm"))]
+         if let Err(error) = self.roster.save_to(&self.files, &self.dirs.accounts_file()) {
+             log::warn!("could not save accounts.json: {error}");
+         }
++        #[cfg(target_family = "wasm")]
++        if let Err(error) = self
++            .roster
++            .save_to(&crate::file::Writer::new(), &self.dirs.accounts_file())
++        {
++            log::warn!("could not save accounts.json: {error}");
++        }
+     }
+ 
+     /// Text a link put in the composer, and the reader never changed. It is
+@@ -2149,8 +2220,12 @@ impl App {
+         self.forget_call_of(&removed);
+         let dirs = self.accounts[index].dirs.clone();
+         // The key outlives the archive only by mistake: forget it once the
+-        // archive is gone, never before.
++        // archive is gone, never before. The browser build has no archive
++        // and no keyring.
++        #[cfg(not(target_family = "wasm"))]
+         let key = crate::archive::archive_key_identity(&dirs.archive_db()).ok();
++        #[cfg(target_family = "wasm")]
++        let key: Option<String> = None;
+         let state_error = std::fs::remove_dir_all(&dirs.state).err();
+         let cache_error = std::fs::remove_dir_all(&dirs.cache)
+             .err()
+@@ -2158,7 +2233,7 @@ impl App {
+         if let Some(identity) = key
+             && !dirs.archive_db().exists()
+             && cfg!(not(test))
+-            && let Err(error) = crate::archive::forget_archive_key(&identity)
++            && let Err(error) = forget_the_archive_key(&identity)
+         {
+             log::warn!("could not delete a removed account's archive key: {error:#}");
+         }
+@@ -2239,12 +2314,22 @@ impl App {
+     /// Whether closing the window keeps ZapFast running, hidden.
+     pub fn keeps_running_on_close(&self) -> bool {
+         closing_keeps_running(
+-            self.dock.is_some(),
++            {
++                #[cfg(not(target_family = "wasm"))]
++                {
++                    self.dock.is_some()
++                }
++                #[cfg(target_family = "wasm")]
++                {
++                    false
++                }
++            },
+             self.tray_shown(),
+             self.settings.keep_running_in_background,
+         )
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     /// Asks the compositor to bring the existing window forward, which niri
+     /// can do on Wayland; see [`fastframe_shell::window::raise_on_compositor`].
+     fn raise_on_compositor(&self) -> bool {
+@@ -2254,6 +2339,13 @@ impl App {
+         fastframe_shell::window::raise_on_compositor()
+     }
+ 
++    /// The browser window is the only surface; there is no compositor
++    /// command to raise.
++    #[cfg(target_family = "wasm")]
++    fn raise_on_compositor(&self) -> bool {
++        false
++    }
++
+     /// Whether a panel shows the tray item now, so a hidden window can be
+     /// brought back from it. On Linux the item exists before a panel shows
+     /// it (ZapFast started at login before the panel), and on a desktop
+@@ -2263,23 +2355,39 @@ impl App {
+         if let Some(shown) = self.test_tray_shown {
+             return shown;
+         }
+-        self.tray
+-            .as_ref()
+-            .is_some_and(fastframe_tray::Tray::is_shown)
++        #[cfg(not(target_family = "wasm"))]
++        {
++            self.tray
++                .as_ref()
++                .is_some_and(fastframe_tray::Tray::is_shown)
++        }
++        #[cfg(target_family = "wasm")]
++        {
++            false
++        }
+     }
+ 
+     /// Whether there is a tray item at all, shown by a panel or not.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn has_tray(&self) -> bool {
+         #[cfg(test)]
+         if self.test_tray_shown.is_some() {
+             return true;
+         }
+-        self.tray.is_some()
++        #[cfg(not(target_family = "wasm"))]
++        {
++            self.tray.is_some()
++        }
++        #[cfg(target_family = "wasm")]
++        {
++            false
++        }
+     }
+ 
+     /// Ends a hidden start's wait for a panel: a panel showing the tray item
+     /// keeps the window hidden, and none by the deadline shows it, since
+     /// nothing else could bring it back.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn check_tray_wait(&mut self, now: Instant) {
+         let Some(deadline) = self.tray_wait else {
+             return;
+@@ -2293,6 +2401,7 @@ impl App {
+         }
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     fn handle_tray(&mut self) {
+         self.sync_tray();
+         let hidden = self.window_hidden;
+@@ -2305,6 +2414,7 @@ impl App {
+                     .filter_map(|event| tray_action(event, hidden)),
+             );
+         }
++
+         let Some(events) = self.tray.as_ref().map(fastframe_tray::Tray::events) else {
+             return;
+         };
+@@ -2318,9 +2428,14 @@ impl App {
+         }
+     }
+ 
++    /// The browser build: no tray item exists.
++    #[cfg(target_family = "wasm")]
++    fn handle_tray(&mut self) {}
++
+     /// What a click on the Windows tray icon asks for: hide the window when
+     /// it is in front, or else bring it up (also when it is open behind
+     /// others). The second release of a double-click asks for nothing.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn tray_click(&mut self, now: Instant) -> Option<Action> {
+         if self
+             .tray_clicked
+@@ -2352,12 +2467,14 @@ impl App {
+         self.has_focus = focused;
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     /// Makes the tray item once "Keep running when the window closes" asks
+     /// for it: only then does it have a window to bring back (#457).
+     fn spawn_tray_if_wanted(&mut self) {
+         if !self.settings.keep_running_in_background {
+             self.tray_failed = false;
+         }
++
+         if self.tray_failed
+             || !wants_tray_item(
+                 self.tray_allowed,
+@@ -2377,9 +2494,15 @@ impl App {
+         self.tray_colour_checked = None;
+     }
+ 
++    /// The browser build: no tray item to spawn.
++    #[cfg(target_family = "wasm")]
++    fn spawn_tray_if_wanted(&mut self) {}
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Offers "Lock ZapFast" in the tray exactly while an app lock password
+     /// is set, so setting or removing one changes the menu at once, and
+     /// makes the item when the setting that wants it is turned on.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn sync_tray(&mut self) {
+         if self.tray.is_none() {
+             self.spawn_tray_if_wanted();
+@@ -2410,9 +2533,16 @@ impl App {
+         }
+     }
+ 
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
++    /// The browser build: no tray item to sync.
++    #[cfg(target_family = "wasm")]
++    fn sync_tray(&mut self) {}
++
++    #[cfg(not(target_family = "wasm"))]
+     /// Keeps the tray icon monochrome against the panel, as the macOS menu
+     /// bar does by itself (#518). Windows has no signal without a window, so
+     /// this asks every few seconds.
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     fn sync_tray_colour(&mut self, now: Instant) {
+         if self
+             .tray_colour_checked
+@@ -2420,6 +2550,7 @@ impl App {
+         {
+             return;
+         }
++
+         self.tray_colour_checked = Some(now);
+         let colour = tray_colour(self.panel_is_dark());
+         if let Some(tray) = &mut self.tray {
+@@ -2427,10 +2558,18 @@ impl App {
+         }
+     }
+ 
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
++    /// The browser build: no tray icon to recolour.
++    #[cfg(target_family = "wasm")]
++    fn sync_tray_colour(&mut self, now: Instant) {
++        let _ = now;
++    }
++
+     /// Whether the desktop's panel is dark, where that can be known. GNOME's
+     /// top bar is dark in light mode too; other Linux panels follow the
+     /// desktop's colour scheme.
+     #[cfg(target_os = "linux")]
++    #[cfg(not(target_family = "wasm"))]
+     fn panel_is_dark(&self) -> Option<bool> {
+         if fastframe_desktop::is_gnome() {
+             return Some(true);
+@@ -2438,15 +2577,23 @@ impl App {
+         self.system_appearance.as_ref()?.dark()
+     }
+ 
++    /// The browser reads no system colour scheme, so this answers nothing;
++    /// the tray maths it feeds is a desktop feature.
++    #[cfg(target_family = "wasm")]
++    #[cfg_attr(target_family = "wasm", allow(dead_code))]
++    fn panel_is_dark(&self) -> Option<bool> {
++        None
++    }
++
+     /// Whether the taskbar is dark, which Windows sets apart from the apps'
+     /// light or dark mode.
+-    #[cfg(windows)]
++    #[cfg(all(windows, not(target_family = "wasm")))]
+     fn panel_is_dark(&self) -> Option<bool> {
+         crate::util::windows_taskbar_dark()
+     }
+ 
+     /// The macOS menu bar recolours its template icon by itself.
+-    #[cfg(not(any(target_os = "linux", windows)))]
++    #[cfg(all(not(any(target_os = "linux", windows)), not(target_family = "wasm")))]
+     fn panel_is_dark(&self) -> Option<bool> {
+         None
+     }
+@@ -2534,7 +2681,17 @@ impl App {
+ 
+     /// Sends a desktop notification for an unseen incoming message.
+     fn maybe_notify(&mut self, chat_id: &str, message: &Message) {
+-        if !self.account().settings.notifications || self.power.conditions().display_off {
++        let display_off = {
++            #[cfg(not(target_family = "wasm"))]
++            {
++                self.power.conditions().display_off
++            }
++            #[cfg(target_family = "wasm")]
++            {
++                false
++            }
++        };
++        if !self.account().settings.notifications || display_off {
+             return;
+         }
+         let Some(chat) = self.chat(chat_id) else {
+@@ -2564,7 +2721,7 @@ impl App {
+         let account = self.account().id.clone();
+         if !self
+             .notifications
+-            .allow(&account, chat_id, std::time::Instant::now(), limited)
++            .allow(&account, chat_id, crate::time::Instant::now(), limited)
+         {
+             return;
+         }
+@@ -2732,6 +2889,10 @@ impl App {
+         ));
+         // Colour emoji in labels, menus, tooltips and text fields; message
+         // bodies paint their own over placeholders, which it leaves alone.
++        // The plugin loads the emoji fonts on first text, which reads the
++        // clock the wasm target does not implement, so it stays off there
++        // and message bodies keep their placeholder layout.
++        #[cfg(not(target_family = "wasm"))]
+         ctx.add_plugin(crate::emoji::plugin());
+         crate::theme::set_font(ctx, self.settings.font);
+         crate::theme::install(ctx);
+@@ -2766,9 +2927,11 @@ impl App {
+         crate::macos::attach(ctx);
+         // The Dock first: on the first window the tray's item takes the
+         // Dock's clicks over, and both are read.
++        #[cfg(not(target_family = "wasm"))]
+         if let Some(dock) = &mut self.dock {
+             dock.attach();
+         }
++        #[cfg(not(target_family = "wasm"))]
+         if let Some(tray) = &mut self.tray {
+             tray.attach();
+         }
+@@ -7027,7 +7190,10 @@ impl App {
+         }
+         for account in &mut self.accounts {
+             if account.settings_dirty {
++                #[cfg(not(target_family = "wasm"))]
+                 account.save_settings(&self.files);
++                #[cfg(target_family = "wasm")]
++                account.save_settings(&crate::file::Writer::new());
+             }
+         }
+         if !self.typing.is_empty() || self.composing {
+@@ -7133,17 +7299,26 @@ impl App {
+     fn save_settings(&mut self) {
+         self.settings_dirty = false;
+         self.last_settings_save = Instant::now();
++        #[cfg(not(target_family = "wasm"))]
+         if let Err(error) = self
+             .settings
+             .save_to(&self.files, &self.dirs.settings_file())
+         {
+             log::warn!("could not save settings: {error}");
+         }
++        #[cfg(target_family = "wasm")]
++        if let Err(error) = self
++            .settings
++            .save_to(&crate::file::Writer::new(), &self.dirs.settings_file())
++        {
++            log::warn!("could not save settings: {error}");
++        }
+     }
+ 
+     /// Remembers the window's size, position and maximized state in the
+     /// settings, in logical pixels, so a window saved while zoomed opens at
+     /// the same size; see [`fastframe_shell::window::Geometry`].
++    #[cfg(not(target_family = "wasm"))]
+     fn sync_window_state(&mut self, ctx: &egui::Context) {
+         let mut geometry = self.settings.window_geometry();
+         if geometry.remember(ctx) {
+@@ -7152,6 +7327,11 @@ impl App {
+         }
+     }
+ 
++    /// The browser window keeps its own geometry; the canvas fills the
++    /// viewport and the platform remembers the tab.
++    #[cfg(target_family = "wasm")]
++    fn sync_window_state(&mut self, _ctx: &egui::Context) {}
++
+     /// What must happen in every pass of an open window, including the
+     /// passes eframe runs without `ui` for a minimized or covered one. Call it
+     /// from `eframe::App::logic`, after [`Self::background_frame`].
+@@ -8041,7 +8221,7 @@ impl App {
+                 if allowed && matches!(path.try_exists(), Ok(false)) {
+                     self.attachment_missing(path);
+                 } else if allowed && path.is_file() {
+-                    if let Err(error) = open::that_detached(&path) {
++                    if let Err(error) = crate::opener::open_detached(&path) {
+                         self.toast_error(format!("Could not open the attachment: {error}"));
+                     }
+                 } else {
+@@ -8078,7 +8258,7 @@ impl App {
+             }
+             Action::OpenFolder(path) => {
+                 if path.is_dir() {
+-                    if let Err(error) = open::that_detached(&path) {
++                    if let Err(error) = crate::opener::open_detached(&path) {
+                         self.toast_error(format!("Could not open the folder: {error}"));
+                     }
+                 } else {
+@@ -9641,7 +9821,7 @@ impl App {
+                     // The choice is process-wide; tests share one process,
+                     // and a window drawn with it would change the layout
+                     // of every other test running beside this one.
+-                    #[cfg(not(test))]
++                    #[cfg(all(not(test), not(target_family = "wasm")))]
+                     fastframe_titlebar::set_enabled(custom);
+                     // Decorations are fixed when a window is made. Replace
+                     // the window, keeping the chat, the link and any call:
+@@ -9690,7 +9870,7 @@ impl App {
+                 let directory = self.dirs.config.join("themes");
+                 std::thread::spawn(move || {
+                     if std::fs::create_dir_all(&directory).is_ok() {
+-                        let _ = open::that(directory);
++                        let _ = crate::opener::open_or_reveal(&directory);
+                     }
+                 });
+             }
+@@ -10438,8 +10618,17 @@ impl App {
+     /// Tells the backend whether the person is looking at the app, so the
+     /// phone keeps its notifications while they are not.
+     fn report_presence(&mut self) {
+-        let looking =
+-            self.window_focused && !self.window_hidden && !self.power.conditions().display_off;
++        let looking = {
++            #[cfg(not(target_family = "wasm"))]
++            {
++                !self.power.conditions().display_off
++            }
++            #[cfg(target_family = "wasm")]
++            {
++                true
++            }
++        } && self.window_focused
++            && !self.window_hidden;
+         let active = self.active;
+         for (index, account) in self.accounts.iter_mut().enumerate() {
+             let online = looking && index == active;
+@@ -10493,6 +10682,7 @@ impl App {
+         self.request_attention(ctx);
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     /// Answers the system's sleep and wake. Every account reconnects its link
+     /// after a wake (Linux and Windows report it; macOS does not yet, so
+     /// there the worker's link watch notices the sleep on its own). Settings
+@@ -10517,6 +10707,10 @@ impl App {
+         }
+     }
+ 
++    /// The browser has no system suspend to react to.
++    #[cfg(target_family = "wasm")]
++    fn handle_power(&mut self) {}
++
+     /// Highlights the taskbar entry for a message that notified while the
+     /// window is open behind others, as KDE Plasma's task manager shows for
+     /// chat apps. The desktop clears it once the window is focused. Linux
+@@ -10524,11 +10718,14 @@ impl App {
+     /// viewport too, since `window_focused` stays false behind the app lock
+     /// even while the lock screen has the focus.
+     fn request_attention(&mut self, ctx: &egui::Context) {
++        #[cfg(not(target_family = "wasm"))]
+         let skip = fastframe_desktop::is_gnome()
+             || hyprland(
+                 std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
+                 std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+             );
++        #[cfg(target_family = "wasm")]
++        let skip = false;
+         self.request_attention_on(ctx, skip);
+     }
+ 
+@@ -10558,6 +10755,7 @@ impl App {
+         match outcome.state {
+             Ok(state) => {
+                 self.start_with_system = crate::autostart::switch(state);
++                #[cfg(not(target_family = "wasm"))]
+                 if outcome.changed && matches!(state, fastframe_autostart::State::NeedsApproval(_))
+                 {
+                     self.toast("Allow ZapFast in System Settings, under Login Items.");
+@@ -10812,6 +11010,27 @@ impl App {
+             self.recording = None;
+             self.recording_failed(&error);
+         }
++        // Recorders the browser is still decoding: the take lands in the
++        // outcome and dispatches from here, where the desktop's blocking
++        // finish is a poll the decode's wake drives.
++        #[cfg(target_family = "wasm")]
++        {
++            let mut landed = Vec::new();
++            self.decoding_voice
++                .retain_mut(|(chat, recorder)| match recorder.take_outcome() {
++                    Some(outcome) => {
++                        landed.push((chat.clone(), outcome));
++                        false
++                    }
++                    None => true,
++                });
++            for (chat, outcome) in landed {
++                match outcome {
++                    Ok(samples) => self.dispatch_voice(chat, samples),
++                    Err(error) => self.recording_failed(&error),
++                }
++            }
++        }
+         // The playback bar, the recording light and the waveform only show
+         // progress, so they step while a screen reader is attached.
+         let stepped = crate::motion::screen_reader_attached(ctx);
+@@ -11365,34 +11584,49 @@ impl App {
+         let Some(chat) = self.open_chat.clone() else {
+             return;
+         };
++        // The browser decodes the take asynchronously; the samples land in
++        // the outcome `tick_audio` polls, and the send fires from there.
++        #[cfg(target_family = "wasm")]
++        {
++            recorder.request_stop();
++            self.decoding_voice.push((chat, recorder));
++            return;
++        }
++        #[cfg(not(target_family = "wasm"))]
+         match recorder.finish() {
+-            Ok(samples) if samples.len() < crate::voice::RATE as usize / 2 => {}
+-            Ok(samples) => {
+-                if self
+-                    .reply_to
+-                    .as_ref()
+-                    .is_some_and(|target| !self.reply_source_visible(target, &chat))
+-                {
+-                    self.send_refused(
+-                        chat,
+-                        self.reply_to.clone(),
+-                        Unsent::Voice(samples),
+-                        Refusal::QuoteUnavailable,
+-                    );
+-                    return;
+-                }
+-                let quoting = self.reply_to.take();
+-                self.backend.send(Command::SendVoice {
+-                    chat,
+-                    samples,
+-                    quoting,
+-                });
+-                self.follow_sent_chat();
+-            }
++            Ok(samples) => self.dispatch_voice(chat, samples),
+             Err(error) => self.recording_failed(&error),
+         }
+     }
+ 
++    /// Sends recorded samples to `chat`, or keeps them as the refused
++    /// send's unsent voice. Takes under half a second go nowhere.
++    fn dispatch_voice(&mut self, chat: ChatId, samples: Vec<f32>) {
++        if samples.len() < crate::voice::RATE as usize / 2 {
++            return;
++        }
++        if self
++            .reply_to
++            .as_ref()
++            .is_some_and(|target| !self.reply_source_visible(target, &chat))
++        {
++            self.send_refused(
++                chat,
++                self.reply_to.clone(),
++                Unsent::Voice(samples),
++                Refusal::QuoteUnavailable,
++            );
++            return;
++        }
++        let quoting = self.reply_to.take();
++        self.backend.send(Command::SendVoice {
++            chat,
++            samples,
++            quoting,
++        });
++        self.follow_sent_chat();
++    }
++
+     fn recording_failed(&mut self, error: &str) {
+         // Microphone errors name only the device and its stream, never what
+         // was said, so the log keeps them for bug reports (#382).
+@@ -11856,7 +12090,10 @@ impl App {
+         }
+         for account in &mut self.accounts {
+             if account.settings_dirty {
++                #[cfg(not(target_family = "wasm"))]
+                 account.save_settings(&self.files);
++                #[cfg(target_family = "wasm")]
++                account.save_settings(&crate::file::Writer::new());
+             }
+         }
+     }
+@@ -11878,7 +12115,8 @@ impl App {
+         for account in &mut self.accounts {
+             account.backend.wait_for_shutdown(deadline);
+         }
+-        self.files.flush(fastframe_file::FLUSH_TIMEOUT);
++        #[cfg(not(target_family = "wasm"))]
++        self.files.flush(crate::file::FLUSH_TIMEOUT);
+     }
+ 
+     /// Stores the open chat's unsent text, which otherwise only moves into
+@@ -12106,12 +12344,14 @@ enum ClipboardPaste {
+     },
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ #[derive(Clone, Default)]
+ struct ClipboardReader {
+     #[cfg(target_os = "linux")]
+     wayland: Option<winit::platform::wayland::Clipboard>,
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
+ impl ClipboardReader {
+     fn files(&self) -> Result<Vec<PathBuf>, String> {
+         #[cfg(target_os = "linux")]
+@@ -12144,7 +12384,7 @@ fn native_clipboard_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
+         .lines()
+         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+         .filter_map(|line| {
+-            let url = reqwest::Url::parse(line).ok()?;
++            let url = url::Url::parse(line).ok()?;
+             if url.host_str().is_some_and(|host| host != "localhost") {
+                 return None;
+             }
+@@ -12189,7 +12429,7 @@ mod native_clipboard_tests {
+         let root = tempfile::tempdir().unwrap();
+         let path = root.path().join("clipboard photo ✓.png");
+         std::fs::write(&path, b"fixture").unwrap();
+-        let uri = reqwest::Url::from_file_path(&path).unwrap();
++        let uri = url::Url::from_file_path(&path).unwrap();
+         let bytes = format!(
+             "# copied files\r\n{uri}\r\n\r\nhttps://example.com/image.png\r\nfile://remote/share/image.png\r\n"
+         );
+@@ -12250,11 +12490,14 @@ fn clipboard_contents(
+ }
+ 
+ /// The clipboard's text, if it holds any.
++#[cfg(not(target_family = "wasm"))]
+ fn clipboard_text() -> Option<String> {
+     arboard::Clipboard::new().ok()?.get_text().ok()
+ }
+ 
+ /// Files copied to the clipboard by a file manager.
++#[cfg(not(target_family = "wasm"))]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn clipboard_files() -> Result<Vec<PathBuf>, String> {
+     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+     clipboard
+@@ -12264,6 +12507,8 @@ fn clipboard_files() -> Result<Vec<PathBuf>, String> {
+ }
+ 
+ /// Clipboard image as width, height, and straight-alpha RGBA.
++#[cfg(not(target_family = "wasm"))]
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
+     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+     let image = clipboard.get_image().map_err(|error| error.to_string())?;
+@@ -12278,6 +12523,7 @@ fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
+ /// The handle stays open: on X11 the copying process serves the data, and
+ /// dropping arboard's last handle leaves the image only to a clipboard
+ /// manager, if there is one.
++#[cfg(not(target_family = "wasm"))]
+ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), String> {
+     thread_local! {
+         static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> =
+@@ -12298,6 +12544,50 @@ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), Strin
+     })
+ }
+ 
++/// The browser build: the system clipboard is the browser's own, reached
++/// through the Clipboard API, which this build does not wire; reads answer
++/// nothing and writes fail politely.
++#[cfg(target_family = "wasm")]
++#[derive(Clone)]
++struct ClipboardReader;
++
++#[cfg(target_family = "wasm")]
++impl ClipboardReader {
++    fn files(&self) -> Result<Vec<PathBuf>, String> {
++        Err("The clipboard is not available in the browser yet".to_owned())
++    }
++
++    fn image(&self) -> Result<(usize, usize, Vec<u8>), String> {
++        Err("The clipboard is not available in the browser yet".to_owned())
++    }
++}
++
++/// The clipboard's text, if it holds any.
++#[cfg(target_family = "wasm")]
++fn clipboard_text() -> Option<String> {
++    None
++}
++
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
++/// Files copied to the clipboard by a file manager.
++#[cfg(target_family = "wasm")]
++fn clipboard_files() -> Result<Vec<PathBuf>, String> {
++    Err("The clipboard is not available in the browser yet".to_owned())
++}
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
++
++/// Clipboard image as width, height, and straight-alpha RGBA.
++#[cfg(target_family = "wasm")]
++fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
++    Err("The clipboard is not available in the browser yet".to_owned())
++}
++
++/// Writes decoded straight-alpha RGBA image bytes to the system clipboard.
++#[cfg(target_family = "wasm")]
++fn write_clipboard_image(_image: &crate::model::DecodedImage) -> Result<(), String> {
++    Err("The clipboard is not available in the browser yet".to_owned())
++}
++
+ impl Delivery {
+     /// Whether an outgoing message is still pending.
+     pub fn in_flight(self) -> bool {
+@@ -12379,6 +12669,7 @@ fn is_user_input(event: &egui::Event) -> bool {
+ /// xdg-activation request, and Hyprland focuses the window for it when
+ /// `misc:focus_on_activate` is on, as Omarchy sets it: a window in a special
+ /// workspace then opens that workspace over what the user is doing (#530).
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
+ fn hyprland(signature: bool, desktop: Option<&str>) -> bool {
+     signature
+         && desktop.is_some_and(|desktop| {
+@@ -15843,7 +16134,7 @@ mod tests {
+         let (release, gate) = std::sync::mpsc::channel::<()>();
+         let gate = std::sync::Mutex::new(gate);
+         let (written, writes) = std::sync::mpsc::channel();
+-        app.files = fastframe_file::Writer::with_write(move |path, contents, access| {
++        app.files = crate::file::Writer::with_write(move |path, contents, access| {
+             gate.lock().unwrap().recv().unwrap();
+             written
+                 .send((path.to_owned(), contents.to_vec(), access))
+@@ -15857,7 +16148,7 @@ mod tests {
+         assert!(app.files.flush(Duration::from_secs(10)));
+         let (path, contents, access) = writes.try_recv().expect("written after the flush");
+         assert_eq!(path, app.dirs.settings_file());
+-        assert_eq!(access, fastframe_file::Access::Default);
++        assert_eq!(access, crate::file::Access::Default);
+         let saved: serde_json::Value = serde_json::from_slice(&contents).unwrap();
+         assert_eq!(saved["check_for_updates"], false);
+     }
+-- 
+2.39.5
+
