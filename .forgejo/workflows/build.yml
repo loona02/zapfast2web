@@ -15,6 +15,78 @@ concurrency:
   cancel-in-progress: ${{ forgejo.ref_name != 'main' }}
 
 jobs:
+  patches:
+    runs-on: [HELLHOUND-666]
+    container: node:22-slim
+    steps:
+      - name: Install base tools
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash build-essential clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev python3-pip
+
+      - name: Checkout source
+        env:
+          TOKEN: ${{ forgejo.token }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$TOKEN"
+          FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
+          git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
+          git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
+
+      - name: Install toolchains
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
+          rustup target add wasm32-unknown-unknown --toolchain stable
+          rustup component add rustfmt clippy
+          pin=$(sed -n 's/^channel = "\(.*\)"/\1/p' source/vendor/zapfast/rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --component rustfmt --component clippy
+          rustup target add wasm32-unknown-unknown --toolchain "$pin"
+          pip install --break-system-packages reuse
+
+      - name: Verify the wasm patch series
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source
+          # The container's git (2.39) cannot check out the zero-padded submodule pin, and a shallow clone would not carry an old pin
+          git clone --quiet https://github.com/crmne/zapfast.git vendor/zapfast
+          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
+          git -C vendor/zapfast checkout --quiet "$pin"
+          ./scripts/verify-patches.sh
+
+      - name: Format check
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source
+          (cd vendor/zapfast && cargo fmt --check)
+          (cd web && cargo fmt --check)
+
+      - name: Lint
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source
+          (cd vendor/zapfast && cargo clippy --target wasm32-unknown-unknown --lib)
+          (cd web && cargo clippy --target wasm32-unknown-unknown)
+
+      - name: Native check
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source/vendor/zapfast
+          cargo check --lib
+
+      - name: License check
+        run: |
+          set -euo pipefail
+          cd source
+          reuse lint
+
   worker:
     runs-on: [HELLHOUND-666]
     container: node:22-slim
