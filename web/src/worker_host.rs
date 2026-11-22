@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The worker's half of the `postMessage` bridge.
+
+use std::rc::Rc;
+
+use wasm_bindgen::JsCast as _;
+use zapfast::backend::wire::{WireCommand, WireEvent};
+use zapfast::backend::{Backend, Command, Waker};
+use zapfast::paths::AppDirs;
+
+pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
+    let scope = worker_scope()?;
+    let dirs = AppDirs::discover();
+    let waker = Waker::default();
+    let mut started = Backend::spawn(dirs.as_account(), waker);
+    // The page cannot reach the startup permit; spend it before the backend is shared, or the loop would never begin.
+    if let Some(startup) = started.take_startup() {
+        let _ = startup.send(());
+    }
+    let backend = Rc::new(started);
+
+    let sender = backend.clone();
+    let on_message = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+        move |event: web_sys::MessageEvent| {
+            let Ok(text) = event.data().dyn_into::<js_sys::JsString>() else {
+                return;
+            };
+            let Ok(command) = serde_json::from_str::<WireCommand>(&String::from(text)) else {
+                log::warn!("Unknown command");
+                return;
+            };
+            sender.send(match command {
+                WireCommand::Reconnect => Command::Reconnect,
+                WireCommand::Unlink => Command::Unlink,
+                WireCommand::Shutdown => Command::Shutdown,
+            });
+        },
+    );
+    scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    on_message.forget();
+
+    let poller = backend;
+    let drain = async move {
+        loop {
+            for event in poller.poll() {
+                if let Some(wire) = WireEvent::from_event(&event)
+                    && let Ok(text) = serde_json::to_string(&wire)
+                {
+                    let _ = scope.post_message(&js_sys::JsString::from(text));
+                }
+            }
+            // A worker has no animation frames; the page's waker repaints when its half receives an event.
+            gloo_timers::future::TimeoutFuture::new(50).await;
+        }
+    };
+    wasm_bindgen_futures::spawn_local(drain);
+    Ok(())
+}
+
+fn worker_scope() -> Result<web_sys::DedicatedWorkerGlobalScope, wasm_bindgen::JsValue> {
+    js_sys::global()
+        .dyn_into::<web_sys::DedicatedWorkerGlobalScope>()
+        .map_err(|_| "this WebAssembly is not running in a dedicated worker".into())
+}

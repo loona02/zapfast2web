@@ -10,9 +10,11 @@ use zapfast::settings::Settings;
 
 mod bridge;
 mod entry;
+mod worker_host;
 
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub async fn start() -> Result<(), wasm_bindgen::JsValue> {
+    zapfast::wasm_support::install_logger();
     // Debug aid: surface panics with their message on the console.
     std::panic::set_hook(Box::new(|info| {
         let location = info
@@ -68,8 +70,7 @@ async fn run_app() -> Result<(), wasm_bindgen::JsValue> {
 
 /// Worker role.
 async fn run_backend() -> Result<(), wasm_bindgen::JsValue> {
-    web_sys::console::log_1(&"zapfast backend: the bridge phase wires this worker".into());
-    Ok(())
+    worker_host::run().await
 }
 
 /// Page-side shell.
