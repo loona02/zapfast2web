@@ -40,7 +40,8 @@ jobs:
         run: |
           set -eu
           cd source
-          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}')
+          # strip the sha256 zero padding, upstream is a sha1 repo
+          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
           git clone --quiet https://github.com/crmne/zapfast.git "$RUNNER_TEMP/zapfast"
           head=$(git -C "$RUNNER_TEMP/zapfast" rev-parse HEAD)
           if [ "$pin" = "$head" ]; then
@@ -78,15 +79,17 @@ jobs:
             echo "pull request for $short already open, skipping"
             exit 0
           fi
-          cd "$RUNNER_TEMP/zapfast"
+          cd "$GITHUB_WORKSPACE/source"
           git config user.name 'zapfast-web CI'
           git config user.email 'ci@localhost'
           git checkout -b "$branch"
-          git update-index --cacheinfo "160000,$head,vendor/zapfast"
+          # a sha1 sha in a sha256 repo needs zero padding on the right
+          padded=$(printf '%-64s' "$head" | tr ' ' '0')
+          git update-index --cacheinfo "160000,$padded,vendor/zapfast"
           git commit -m "chore: bump zapfast pin to $short" -m "patch series applies clean onto $short [skip ci]"
           remote="${{ forgejo.server_url }}/${{ forgejo.repository }}.git"
           git push "https://oauth2:${TOKEN}@${remote#https://}" "$branch"
-          changes=$(git log --oneline "$pin..$head" | head -n 30)
+          changes=$(git -C "$RUNNER_TEMP/zapfast" log --oneline "$pin..$head" | head -n 30)
           jq -n --arg short "$short" --arg changes "$changes" \
             '{title: ("chore: bump zapfast pin to " + $short),
               body: ("Upstream moved to " + $short + "; the patch series applies clean.\n\n" + $changes),
