@@ -35,6 +35,15 @@ jobs:
           git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
           git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
 
+      - name: Checkout vendored zapfast
+        run: |
+          set -euo pipefail
+          cd source
+          # The container's git (2.39) cannot check out the zero-padded submodule pin, and a shallow clone would not carry an old pin
+          git clone --quiet https://github.com/crmne/zapfast.git vendor/zapfast
+          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
+          git -C vendor/zapfast checkout --quiet "$pin"
+
       - name: Install toolchains
         run: |
           set -euo pipefail
@@ -52,10 +61,6 @@ jobs:
           set -euo pipefail
           . "$HOME/.cargo/env"
           cd source
-          # The container's git (2.39) cannot check out the zero-padded submodule pin, and a shallow clone would not carry an old pin
-          git clone --quiet https://github.com/crmne/zapfast.git vendor/zapfast
-          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
-          git -C vendor/zapfast checkout --quiet "$pin"
           ./scripts/verify-patches.sh
 
       - name: Format check
