@@ -1,28 +1,27 @@
-From 1f3d9e08b71373696704b9452a0b280c339de16b Mon Sep 17 00:00:00 2001
+From 7bb75d8972a90644ae72246c9de523d7dcf6faee Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:04 +0000
 Subject: [PATCH 16/24] feat: split transport into native and web twins
 
-The desktop dials WhatsApp's WebSocket itself: DNS resolution, Happy
-Eyeballs racing, TLS and the handshake. The browser owns all of that
-for wss://, so the web twin is a TransportFactory that hands the
-dialing to the page's own WebSocket and translates its callbacks onto
-the event channel the protocol library expects, close codes and all.
+The desktop dials the WhatsApp WebSocket with Happy Eyeballs,
+resolving per dial so a dead address family loses to a live one
+(crmne/zapfast#212). The browser owns sockets and TLS, so the web
+twin hands the dialing to the page's WebSocket and translates its
+callbacks into the transport pair the protocol library expects.
 ---
- src/transport.rs        | 373 ++--------------------------------------
+ src/transport.rs        | 372 ++--------------------------------------
  src/transport/native.rs | 366 +++++++++++++++++++++++++++++++++++++++
- src/transport/web.rs    | 138 +++++++++++++++
- 3 files changed, 516 insertions(+), 361 deletions(-)
+ src/transport/web.rs    | 136 +++++++++++++++
+ 3 files changed, 513 insertions(+), 361 deletions(-)
  create mode 100644 src/transport/native.rs
  create mode 100644 src/transport/web.rs
 
 diff --git a/src/transport.rs b/src/transport.rs
-index 784867b..6b3988b 100644
+index 784867b..e6e93d7 100644
 --- a/src/transport.rs
 +++ b/src/transport.rs
-@@ -1,366 +1,17 @@
+@@ -1,366 +1,16 @@
 -//! The direct WhatsApp WebSocket, dialed with Happy Eyeballs.
-+//! The direct WhatsApp WebSocket, dialed with Happy Eyeballs, on the desktop.
  //!
 -//! The Tokio transport this replaces resolves the host and dials the first
 -//! address DNS returns. On a dual-stack network whose IPv6 has a route but no
@@ -773,10 +772,10 @@ index 0000000..784867b
 +}
 diff --git a/src/transport/web.rs b/src/transport/web.rs
 new file mode 100644
-index 0000000..e2e37bd
+index 0000000..f239ccb
 --- /dev/null
 +++ b/src/transport/web.rs
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,136 @@
 +//! The WebSocket transport the browser backend dials WhatsApp through.
 +//!
 +//! The desktop's transport factory owns TCP sockets and TLS; the browser
@@ -837,7 +836,6 @@ index 0000000..e2e37bd
 +    }
 +}
 +
-+/// One page WebSocket speaking WhatsApp's wire protocol.
 +pub struct WebTransport {
 +    socket: WebSocket,
 +    sink: async_channel::Sender<TransportEvent>,
@@ -866,7 +864,6 @@ index 0000000..e2e37bd
 +        let close_sink = sink.clone();
 +        let on_close = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::CloseEvent)>::new(
 +            move |event: web_sys::CloseEvent| {
-+                // The RFC 6455 close code, when the server sent one.
 +                let _ = close_sink.try_send(TransportEvent::Disconnected(
 +                    DisconnectReason::ServerClose {
 +                        code: if event.code() == 0 {

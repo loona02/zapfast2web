@@ -1,30 +1,28 @@
-From fef59ccc88cc56f4904b1b43bea27886ad2f14f1 Mon Sep 17 00:00:00 2001
+From 98b78b5842ab407467b4f9fa3fe76c06e31eec74 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:38:20 +0000
 Subject: [PATCH 10/24] feat: split camera into native and web twins
 
-Video4Linux, AVFoundation and Media Foundation give the desktop its
-call camera. The web twin keeps the Source and DeviceList shapes with
-no camera, until the WebRTC phase wires getUserMedia; the mode maths
-and I420 conversion stay shared pure code.
+The desktop opens the camera through linuxvideo, AVFoundation or
+Media Foundation and converts every frame to the YUV 4:2:0 the
+encoder reads. No getUserMedia wiring exists yet, so the web twin
+offers no devices and keeps the mode maths the call UI's tests share.
 ---
- src/camera.rs        | 1043 +-----------------------------------------
+ src/camera.rs        | 1041 +-----------------------------------------
  src/camera/native.rs | 1035 +++++++++++++++++++++++++++++++++++++++++
- src/camera/web.rs    |  129 ++++++
- 3 files changed, 1177 insertions(+), 1030 deletions(-)
+ src/camera/web.rs    |  115 +++++
+ 3 files changed, 1161 insertions(+), 1030 deletions(-)
  create mode 100644 src/camera/native.rs
  create mode 100644 src/camera/web.rs
 
 diff --git a/src/camera.rs b/src/camera.rs
-index f5cbdae..4e1be4d 100644
+index f5cbdae..af75510 100644
 --- a/src/camera.rs
 +++ b/src/camera.rs
-@@ -1,1035 +1,18 @@
+@@ -1,1035 +1,16 @@
 -//! Camera capture for video calls, on every platform: Video4Linux through
 -//! linuxvideo on Linux, AVFoundation on macOS and Media Foundation on Windows
 -//! through nokhwa.
-+//! The call camera, through Video4Linux, AVFoundation or Media Foundation on
-+//! the desktop.
  //!
 -//! A camera hands over frames in its own format (YU12/I420, YUYV, NV12, MJPEG, RGB or
 -//! grey) and at its own size. [`Source`] asks for the mode that best fits the
@@ -2111,17 +2109,16 @@ index 0000000..f5cbdae
 +}
 diff --git a/src/camera/web.rs b/src/camera/web.rs
 new file mode 100644
-index 0000000..8b915d3
+index 0000000..6169ed6
 --- /dev/null
 +++ b/src/camera/web.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,115 @@
 +//! Browser camera: no getUserMedia wiring, so the device list is empty
 +//! and a source cannot be opened; the mode maths is the desktop's pure
 +//! code, kept for the call UI's tests.
 +
 +use crate::time::Instant;
 +
-+/// A pixel format a camera delivers.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum Pixel {
 +    I420,
@@ -2132,7 +2129,6 @@ index 0000000..8b915d3
 +    Bgr,
 +}
 +
-+/// A mode a camera offers.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub struct Mode {
 +    pub width: u32,
@@ -2141,60 +2137,48 @@ index 0000000..8b915d3
 +    pub pixel: Pixel,
 +}
 +
-+/// What one camera read returned.
 +#[derive(Debug)]
 +pub enum Read {
-+    /// A whole frame landed in the buffer, taken at this instant.
 +    Frame(Instant),
 +    /// The camera delivered something that is not a picture; read again.
 +    Idle,
-+    /// The camera is gone: refused, or taken by another program.
 +    Ended,
 +}
 +
-+/// The camera device list. The browser has none to offer yet.
 +pub fn cameras() -> Vec<(String, String)> {
 +    Vec::new()
 +}
 +
-+/// A camera that cannot be opened in the browser yet.
 +pub struct Source {
 +    size: (usize, usize),
 +    fps: u32,
 +}
 +
 +impl Source {
-+    /// The browser cannot open a camera yet.
 +    pub fn open(_id: Option<&str>, budget: (usize, usize), fps: u32) -> Result<Self, String> {
 +        let _ = (budget, fps);
 +        Err("The camera is not available in the browser yet".to_owned())
 +    }
 +
-+    /// The size frames are delivered at.
 +    pub fn size(&self) -> (usize, usize) {
 +        self.size
 +    }
 +
-+    /// The rate frames are delivered at.
 +    pub fn fps(&self) -> u32 {
 +        self.fps
 +    }
 +
-+    /// Reads a frame; a browser camera never delivers one.
 +    pub fn read(&mut self, _out: &mut [u8], _size: (usize, usize)) -> Read {
 +        Read::Ended
 +    }
 +
-+    /// Reads a frame without converting it; never delivers one.
 +    pub fn skip(&mut self) -> Read {
 +        Read::Ended
 +    }
 +
-+    /// Stops the camera.
 +    pub fn stop(&mut self) {}
 +}
 +
-+/// Picks the best mode for a budget; the same choice the desktop makes.
 +pub fn choose_mode(modes: &[Mode], budget: (usize, usize), fps: u32) -> Option<Mode> {
 +    let (long, short) = (budget.0.max(budget.1), budget.0.min(budget.1));
 +    let fits = |mode: &Mode| {

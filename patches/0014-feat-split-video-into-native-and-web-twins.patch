@@ -1,26 +1,27 @@
-From d7de74895a9438f0d1ca43fa0ca3d655f6eb8fa1 Mon Sep 17 00:00:00 2001
+From 6b78acf3f1177097ea382a7cb9fa38065ba388d9 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:41 +0000
 Subject: [PATCH 14/24] feat: split video into native and web twins
 
-Video decode, openh264 encode and the camera pipeline are native
-libraries. The web twin keeps the Player and pipeline shapes with
-unsupported errors, until browser pipelines (WebCodecs or MSE) land.
+The desktop demuxes the MP4, decodes H.264 with openh264 and the AAC
+track with symphonia, and the audio's position steers the clock. No
+decoder is wired on the browser yet, so the web twin answers every
+playback request with "not playing" and keeps the pure clock and
+geometry helpers.
 ---
- src/video.rs        | 2146 +------------------------------------------
+ src/video.rs        | 2145 +------------------------------------------
  src/video/native.rs | 2139 ++++++++++++++++++++++++++++++++++++++++++
- src/video/web.rs    |  280 ++++++
- 3 files changed, 2431 insertions(+), 2134 deletions(-)
+ src/video/web.rs    |  244 +++++
+ 3 files changed, 2394 insertions(+), 2134 deletions(-)
  create mode 100644 src/video/native.rs
  create mode 100644 src/video/web.rs
 
 diff --git a/src/video.rs b/src/video.rs
-index 7cb9ab3..eabab0f 100644
+index 7cb9ab3..5721704 100644
 --- a/src/video.rs
 +++ b/src/video.rs
-@@ -1,2139 +1,17 @@
+@@ -1,2139 +1,16 @@
 -//! In-app playback for video messages and round video notes.
-+//! Video-message playback, through mp4/openh264/symphonia on the desktop.
  //!
 -//! One video plays at a time. A thread demuxes the MP4 with `mp4`, decodes
 -//! its H.264 track with `openh264` (as `animation` does for GIFs), and hands
@@ -4317,10 +4318,10 @@ index 0000000..7cb9ab3
 +}
 diff --git a/src/video/web.rs b/src/video/web.rs
 new file mode 100644
-index 0000000..f512678
+index 0000000..99350c4
 --- /dev/null
 +++ b/src/video/web.rs
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,244 @@
 +//! Browser video messages: no decoder is wired, so the API surface stands
 +//! for the UI to compile and every playback request answers "not playing".
 +//! The clock and the geometry helpers are the same pure math as the
@@ -4335,7 +4336,6 @@ index 0000000..f512678
 +use crate::backend::Waker;
 +use crate::time::Instant;
 +
-+/// Where the player stands.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum State {
 +    /// Waiting for the first frame after starting or seeking.
@@ -4366,7 +4366,6 @@ index 0000000..f512678
 +    }
 +}
 +
-+/// What the player cannot do with a message.
 +#[derive(Debug)]
 +pub enum Notice {
 +    /// ZapFast cannot decode this video, so it should open in the system player.
@@ -4396,7 +4395,6 @@ index 0000000..f512678
 +}
 +
 +impl Clock {
-+    /// The position now.
 +    pub fn position(&self, now: Instant) -> Duration {
 +        match self.since {
 +            Some(since) => {
@@ -4408,7 +4406,6 @@ index 0000000..f512678
 +        }
 +    }
 +
-+    /// Sets the speed, keeping the position.
 +    pub fn set_speed(&mut self, speed: f32, now: Instant) {
 +        let anchor = self.position(now);
 +        let permille = (speed.clamp(0.25, 4.0) * 1000.0).round() as u32;
@@ -4416,39 +4413,33 @@ index 0000000..f512678
 +        self.permille = permille;
 +    }
 +
-+    /// Whether the clock runs.
 +    pub fn running(&self) -> bool {
 +        self.since.is_some()
 +    }
 +
-+    /// Stops the clock.
 +    pub fn pause(&mut self, now: Instant) {
 +        let anchor = self.position(now);
 +        self.anchor = anchor;
 +        self.since = None;
 +    }
 +
-+    /// Starts the clock again.
 +    pub fn resume(&mut self, now: Instant) {
 +        if !self.running() {
 +            self.since = Some(now);
 +        }
 +    }
 +
-+    /// Jumps to a position.
 +    pub fn seek(&mut self, to: Duration, now: Instant) {
 +        self.anchor = to;
 +        self.since = self.since.is_some().then_some(now);
 +    }
 +
-+    /// Adopts the sound player's position, keeping the running state.
 +    pub fn follow(&mut self, sound: Duration, now: Instant) {
 +        self.anchor = sound;
 +        self.since = self.since.is_some().then_some(now);
 +    }
 +}
 +
-+/// The first item whose time has come, and everything before it.
 +pub fn take_due<T>(queue: &mut VecDeque<(Duration, T)>, position: Duration) -> Option<T> {
 +    if queue.front().is_some_and(|(at, _)| *at <= position) {
 +        return queue.pop_front().map(|(_, item)| item);
@@ -4456,7 +4447,6 @@ index 0000000..f512678
 +    None
 +}
 +
-+/// The unit UV rect of a video of this size, letterboxed to 16:9 at most.
 +pub fn square_uv(width: f32, height: f32) -> egui::Rect {
 +    let aspect = width / height.max(f32::EPSILON);
 +    if aspect >= 1.0 {
@@ -4474,7 +4464,6 @@ index 0000000..f512678
 +    }
 +}
 +
-+/// The points of a ring arc, for the round progress indicator.
 +pub fn arc(center: egui::Pos2, radius: f32, fraction: f32) -> Vec<egui::Pos2> {
 +    const STEPS: usize = 32;
 +    (0..=STEPS)
@@ -4489,14 +4478,11 @@ index 0000000..f512678
 +        .collect()
 +}
 +
-+/// Converts the peer's video bytes to a picture. The browser has no decoder
-+/// wired yet, so the picture is never produced.
 +#[cfg_attr(target_family = "wasm", allow(dead_code))]
 +pub(crate) fn rgb_image(_bytes: &[u8], _turns: u8, _side: u32) -> Option<egui::ColorImage> {
 +    None
 +}
 +
-+/// How many quarter turns a video orientation byte asks for.
 +#[cfg_attr(target_family = "wasm", allow(dead_code))]
 +pub(crate) fn orientation_turns(orientation: u8) -> u8 {
 +    match orientation {
@@ -4505,27 +4491,22 @@ index 0000000..f512678
 +    }
 +}
 +
-+/// One video message being played. The browser never plays one yet.
 +#[derive(Default)]
 +pub struct Player {
 +    speed: f32,
 +}
 +
 +impl Player {
-+    /// Registers the texture store. Nothing loads textures yet.
 +    pub fn attach(&mut self, _ctx: &egui::Context) {}
 +
-+    /// A player that never plays.
 +    pub fn new(_waker: Waker) -> Self {
 +        Self { speed: 1.0 }
 +    }
 +
-+    /// The playback speed of the current message.
 +    pub fn speed(&self) -> f32 {
 +        self.speed
 +    }
 +
-+    /// Steps the speed through the cycle.
 +    pub fn cycle_speed(&mut self) {
 +        const CYCLE: [f32; 3] = [1.0, 1.5, 2.0];
 +        self.speed = CYCLE
@@ -4535,68 +4516,52 @@ index 0000000..f512678
 +            .unwrap_or(CYCLE[0]);
 +    }
 +
-+    /// Sets the playback speed.
 +    pub fn set_speed(&mut self, speed: f32) {
 +        self.speed = speed.clamp(0.25, 4.0);
 +    }
 +
-+    /// Mutes the sound while a voice message records.
 +    pub fn silence(&mut self) {}
 +
-+    /// Starts or stops playing a message. The browser cannot play it.
 +    pub fn toggle(&mut self, _message: &str, _path: &Path) {
 +        self.stop();
 +    }
 +
-+    /// Seeks within the current message. Nothing plays, so nothing changes.
 +    pub fn seek(&mut self, _message: &str, _fraction: f32) {}
 +
-+    /// Shows or leaves the expanded view.
 +    pub fn set_expanded(&mut self, _expanded: bool) {}
 +
-+    /// The largest square side the current video needs. None plays.
 +    pub fn side(&self) -> u32 {
 +        0
 +    }
 +
-+    /// Whether the current video is muted.
 +    pub fn muted(&self) -> bool {
 +        false
 +    }
 +
-+    /// Mutes or unmutes.
 +    pub fn toggle_mute(&mut self) {}
 +
-+    /// Stops playback.
 +    pub fn stop(&mut self) {}
 +
-+    /// Whether a video is being shown.
 +    pub fn is_active(&self) -> bool {
 +        false
 +    }
 +
-+    /// Resumes after a pause.
 +    pub fn resume(&mut self) {}
 +
-+    /// The path of the playing video, if any.
 +    pub fn path(&self) -> Option<&Path> {
 +        None
 +    }
 +
-+    /// The message being played, if any.
 +    pub fn message(&self) -> Option<&str> {
 +        None
 +    }
 +
-+    /// The state of one message's playback.
 +    pub fn status(&self, _message: &str) -> Option<Status> {
 +        None
 +    }
 +
-+    /// Marks a message as seen. Nothing plays, so there is nothing to mark.
 +    pub fn saw(&self, _message: &str) {}
 +
-+    /// Advances playback and returns what the UI must do next.
 +    pub fn poll(&mut self, _ctx: &egui::Context) -> Option<Notice> {
 +        None
 +    }

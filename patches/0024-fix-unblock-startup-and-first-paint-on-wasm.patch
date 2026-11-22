@@ -1,22 +1,19 @@
-From 38a264a651aa1d72d0b20230955957df6d37403b Mon Sep 17 00:00:00 2001
+From 2dbac9644ab9b720455565678fbf94da809ac9b6 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:42:09 +0000
 Subject: [PATCH 24/24] fix: unblock startup and first paint on wasm
 
-wasm32-unknown-unknown has no system clock and no installed fonts, so
-every startup path that read the time or scanned fontconfig panicked.
-jiff already gains js through the Cargo split; here the font paths
-follow: no system fallbacks and always Inter as the primary face on
-wasm (fastframe-fonts scans fontconfig and reads the clock), and the
-colour emoji plugin stays desktop-only (its font load reads the clock
-inside frame 1's paint). The release build serves and paints: the
-welcome screen draws, zero panics.
+Every path that read the clock at startup, the emoji font scan, the
+system font probe and the font fallback scan, blocked first paint
+on wasm, where std's clock is not implemented. The browser build
+skips all three and pins Inter as the interface font, with the
+caption button shapes shared so every target compiles.
 ---
  src/backend/picture_edit.rs |  9 ++++++
  src/blocking.rs             |  2 ++
- src/emoji.rs                | 22 +++++++++++---
- src/theme.rs                | 58 +++++++++++++++++++++++++++++++++----
- 4 files changed, 81 insertions(+), 10 deletions(-)
+ src/emoji.rs                | 22 ++++++++++++---
+ src/theme.rs                | 55 +++++++++++++++++++++++++++++++++----
+ 4 files changed, 78 insertions(+), 10 deletions(-)
 
 diff --git a/src/backend/picture_edit.rs b/src/backend/picture_edit.rs
 index 194c9bc..74dbbae 100644
@@ -152,20 +149,19 @@ index 7a27ec9..4159df5 100644
  }
  
 diff --git a/src/theme.rs b/src/theme.rs
-index d51b5a5..156a77d 100644
+index d51b5a5..d1c9bc1 100644
 --- a/src/theme.rs
 +++ b/src/theme.rs
-@@ -661,7 +661,8 @@ pub fn install(ctx: &egui::Context) {
+@@ -661,7 +661,7 @@ pub fn install(ctx: &egui::Context) {
      // Served by a loader that never forgets them, so `reduce_texture_memory`
      // below cannot leave an icon drawn at two sizes without bytes.
      fastframe_icons::install::<Icon>(ctx);
 -    // The drawn caption buttons' fallback glyphs.
-+    // The drawn caption buttons' fallback glyphs. The browser draws none.
 +    #[cfg(not(target_family = "wasm"))]
      fastframe_titlebar::install(ctx);
      // Drop the raw bytes and the decoded pixels once a texture is on the GPU.
      // egui keeps all three copies of every image otherwise, and only ever
-@@ -789,7 +790,18 @@ fn primary_font() -> fastframe_fonts::Primary {
+@@ -789,7 +789,18 @@ fn primary_font() -> fastframe_fonts::Primary {
      if cfg!(test) || INTER.load(std::sync::atomic::Ordering::Acquire) {
          fastframe_fonts::Primary::Inter
      } else {
@@ -185,7 +181,7 @@ index d51b5a5..156a77d 100644
      }
  }
  
-@@ -799,9 +811,13 @@ fn primary_font() -> fastframe_fonts::Primary {
+@@ -799,9 +810,13 @@ fn primary_font() -> fastframe_fonts::Primary {
  /// the [`tabular`] timers.
  fn install_fonts(ctx: &egui::Context) {
      let primary = primary_font();
@@ -202,7 +198,7 @@ index d51b5a5..156a77d 100644
      add_tabular(&mut fonts);
      text_rendering().apply_to(&mut fonts);
      ctx.set_fonts(fonts);
-@@ -1508,6 +1524,7 @@ pub fn preview_macos(ctx: &egui::Context) {
+@@ -1508,6 +1523,7 @@ pub fn preview_macos(ctx: &egui::Context) {
      ctx.data_mut(|data| data.insert_temp(egui::Id::new("macos-preview"), true));
  }
  
@@ -210,11 +206,10 @@ index d51b5a5..156a77d 100644
  /// Horizontal clearance for the window's buttons at the left of its top
  /// edge: the traffic lights on macOS, which do not scale with UI zoom, or the
  /// caption buttons ZapFast draws where the desktop puts them on the left.
-@@ -1523,6 +1540,12 @@ pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
+@@ -1523,6 +1539,11 @@ pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
      }
  }
  
-+/// The browser has no traffic lights inset.
 +#[cfg(target_family = "wasm")]
 +pub fn traffic_light_inset(_ctx: &egui::Context) -> f32 {
 +    0.0
@@ -223,7 +218,7 @@ index d51b5a5..156a77d 100644
  /// Whether ZapFast draws the window's title bar itself: on Windows and
  /// Linux when Settings > Appearance > Custom title bar is on
  /// (fastframe-titlebar), or in a layout test's preview of it.
-@@ -1535,7 +1558,14 @@ pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
+@@ -1535,7 +1556,14 @@ pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
          return true;
      }
      let _ = ctx;
@@ -239,7 +234,7 @@ index d51b5a5..156a77d 100644
  }
  
  /// Whether the headers run to the window's top edge and share it with the
-@@ -1545,6 +1575,7 @@ pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
+@@ -1545,6 +1573,7 @@ pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
      macos_chrome(ctx) || drawn_titlebar(ctx)
  }
  
@@ -247,7 +242,7 @@ index d51b5a5..156a77d 100644
  /// The room the caption buttons ZapFast draws take at each end of the top
  /// edge, beside a header [`TOP_BAR_HEIGHT`] tall. Zero on macOS (the traffic
  /// lights are [`traffic_light_inset`]), under the desktop's own title bar,
-@@ -1567,6 +1598,21 @@ pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
+@@ -1567,6 +1596,20 @@ pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
      fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT)
  }
  
@@ -260,7 +255,6 @@ index d51b5a5..156a77d 100644
 +    pub height: f32,
 +}
 +
-+/// The browser draws no caption buttons, so nothing is reserved.
 +#[cfg(target_family = "wasm")]
 +pub fn caption_footprint(_ctx: &egui::Context) -> Footprint {
 +    Footprint::default()

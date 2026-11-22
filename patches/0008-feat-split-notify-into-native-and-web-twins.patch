@@ -1,30 +1,27 @@
-From 1893cf59ef5ab3223bf7f5c5741cf115c4b4b675 Mon Sep 17 00:00:00 2001
+From b287d6f8be00775899a6c7417252eeb240f3b3ae Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:37:48 +0000
 Subject: [PATCH 08/24] feat: split notify into native and web twins
 
-Desktop notifications deliver through fastframe-notifications. The web
-twin shows them through the Web Notifications API: the permission is
-asked for lazily at the first notification the settings allow, a
-refusal or a missing permission means no delivery, and a click lands
-on the same notification_opens queue the desktop's dbus activation
-feeds.
+Notifications go through the platform's service on the desktop and
+the Web Notifications API in the browser, where the permission is
+asked lazily by the first notification the settings allow and clicks
+land on the same queue the desktop feeds. Badge and taskbar types
+stand empty on the web.
 ---
- src/notify.rs        | 878 +------------------------------------------
+ src/notify.rs        | 876 +------------------------------------------
  src/notify/native.rs | 869 ++++++++++++++++++++++++++++++++++++++++++
- src/notify/web.rs    | 218 +++++++++++
- 3 files changed, 1101 insertions(+), 864 deletions(-)
+ src/notify/web.rs    | 195 ++++++++++
+ 3 files changed, 1076 insertions(+), 864 deletions(-)
  create mode 100644 src/notify/native.rs
  create mode 100644 src/notify/web.rs
 
 diff --git a/src/notify.rs b/src/notify.rs
-index 12f8597..0b35e06 100644
+index 12f8597..0076053 100644
 --- a/src/notify.rs
 +++ b/src/notify.rs
-@@ -1,869 +1,19 @@
+@@ -1,869 +1,17 @@
 -//! Desktop notifications when the app is hidden, unfocused, or on another chat.
-+//! Desktop notifications through fastframe-notifications, and the taskbar
-+//! badge through fastframe-dock.
  //!
 -//! Delivery uses the platform notification service. Each notification runs on
 -//! its own thread because delivery and click handling can block. A click hands
@@ -1782,10 +1779,10 @@ index 0000000..3d70596
 +}
 diff --git a/src/notify/web.rs b/src/notify/web.rs
 new file mode 100644
-index 0000000..1cdfdcb
+index 0000000..a2c5767
 --- /dev/null
 +++ b/src/notify/web.rs
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,195 @@
 +//! Browser notifications: the Web Notifications API the page itself
 +//! offers.
 +//!
@@ -1806,51 +1803,41 @@ index 0000000..1cdfdcb
 +use crate::settings::NotificationSound;
 +use crate::time::Instant;
 +
-+/// The dock badge count the taskbar would show. The browser has no dock
-+/// badge; the type stands so the app's field compiles.
 +#[derive(Default)]
 +pub struct Badge {
 +    count: u32,
 +}
 +
 +impl Badge {
-+    /// A badge on the desktop entry; a no-op type in the browser.
 +    pub fn new(_entry: &str) -> Self {
 +        Self::default()
 +    }
 +
-+    /// Sets the badge count.
 +    pub fn set(&mut self, count: u32) {
 +        self.count = count;
 +    }
 +
-+    /// The badge count.
 +    pub fn count(&self) -> u32 {
 +        self.count
 +    }
 +}
 +
-+/// The Windows taskbar overlay. The browser has none.
 +#[derive(Default)]
 +pub struct Taskbar;
 +
 +impl Taskbar {
-+    /// A taskbar overlay; a no-op type in the browser.
 +    pub fn new() -> Self {
 +        Self
 +    }
 +
-+    /// Sets the overlay count.
 +    pub fn set(&mut self, _count: u32) {}
 +}
 +
-+/// The screen-reader text of a badge count.
 +pub fn badge_description(count: u32, locale: Locale) -> String {
 +    crate::i18n::ngettext(locale, "{} unread message", "{} unread messages", count)
 +        .replace("{}", &count.to_string())
 +}
 +
-+/// Chat and message a clicked notification opens.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct NotificationTarget {
 +    pub account: AccountId,
@@ -1858,14 +1845,10 @@ index 0000000..1cdfdcb
 +    pub message: Option<String>,
 +}
 +
-+/// The key a call's notification waits under, apart from the chat's message
-+/// notifications.
 +fn call_key(chat: &str) -> String {
 +    format!("call:{chat}")
 +}
 +
-+/// How long a chat stays quiet after a notification when its notifications
-+/// are limited.
 +const THROTTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
 +
 +/// Notifications that may still wait for a click. The browser shows none,
@@ -1877,8 +1860,6 @@ index 0000000..1cdfdcb
 +}
 +
 +impl Notifications {
-+    /// Whether a limited chat may notify now; the same window the desktop
-+    /// keeps.
 +    pub fn allow(&self, account: &AccountId, chat: &str, now: Instant, limited: bool) -> bool {
 +        if !limited {
 +            return true;
@@ -1895,26 +1876,19 @@ index 0000000..1cdfdcb
 +        true
 +    }
 +
-+    /// Lets the chat's next message notify at once, because the chat was
-+    /// looked at.
 +    pub fn reset_throttle(&self, account: &AccountId, chat: &str) {
 +        crate::wasm_support::lock(&self.throttle)
 +            .remove(&(account.as_str().to_owned(), chat.to_owned()));
 +    }
 +
-+    /// Withdraws a chat's waiting notifications. Nothing waits in the
-+    /// browser.
 +    pub fn clear(&mut self, _account: &AccountId, _chat: &str) {}
 +
-+    /// Withdraws a call's notification. Nothing waits in the browser.
 +    pub fn clear_call(&mut self, account: &AccountId, chat: &str) {
 +        self.clear(account, &call_key(chat));
 +    }
 +
-+    /// Withdraws every notification of one account.
 +    pub fn clear_account(&mut self, _account: &AccountId) {}
 +
-+    /// Withdraws every notification.
 +    pub fn clear_all(&mut self) {}
 +
 +    /// Shows a notification through the Web Notifications API. A refusal

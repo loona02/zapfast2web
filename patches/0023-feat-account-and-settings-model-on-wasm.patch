@@ -1,18 +1,19 @@
-From 7c9dd03ee0aefbede9b76e118e4add5046163d76 Mon Sep 17 00:00:00 2001
+From 69959bb0c56fbc0d9220ca259a694fd038b5e130 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:41:49 +0000
 Subject: [PATCH 23/24] feat: account and settings model on wasm
 
-The account's save path and the settings' WindowGeometry move off
-desktop-only types; the account-1 migration save is desktop-only (the
-fs stub would answer Unsupported). save_to writes through crate::file's
-Writer, which is the platform storage on wasm.
+Paths name storage slots the page backs with OPFS and localStorage,
+with a fixed layout because the page has no working directory.
+Settings keep the desktop's shape and validation, including the
+window geometry bounds and the Wayland and macOS quirks, and an
+absent store reads the same as a missing file.
 ---
  src/account.rs  |   6 +-
  src/main.rs     |  15 +++--
- src/paths.rs    |  67 ++++++++++++++++----
- src/settings.rs | 163 +++++++++++++++++++++++++++++++++++++++---------
- 4 files changed, 201 insertions(+), 50 deletions(-)
+ src/paths.rs    |  66 ++++++++++++++++----
+ src/settings.rs | 161 +++++++++++++++++++++++++++++++++++++++---------
+ 4 files changed, 198 insertions(+), 50 deletions(-)
 
 diff --git a/src/account.rs b/src/account.rs
 index a2f5f1c..4a7b7ae 100644
@@ -103,7 +104,7 @@ index 3a30cb5..b783427 100644
          // The chat header is 60 points and zooms; the linking screen keeps
          // AppKit's own 28-point strip.
 diff --git a/src/paths.rs b/src/paths.rs
-index 10c1f01..f4d6ab1 100644
+index 10c1f01..9deda6d 100644
 --- a/src/paths.rs
 +++ b/src/paths.rs
 @@ -5,6 +5,7 @@
@@ -153,11 +154,10 @@ index 10c1f01..f4d6ab1 100644
      /// Adopts earlier names, newest first, without replacing existing data.
      /// Call only after acquiring the instance guard, and never for demo runs.
      pub fn adopt_previous_names(&self) -> std::io::Result<()> {
-@@ -64,7 +82,13 @@ impl AppDirs {
+@@ -64,7 +82,12 @@ impl AppDirs {
          }
          Ok(())
      }
-+    /// The browser has no earlier desktop names to adopt.
 +    #[cfg(target_family = "wasm")]
 +    pub fn adopt_previous_names(&self) -> std::io::Result<()> {
 +        Ok(())
@@ -167,7 +167,7 @@ index 10c1f01..f4d6ab1 100644
      fn adopt(&self, old: &Self) -> std::io::Result<()> {
          for (from, to) in [
              (&old.config, &self.config),
-@@ -134,8 +158,16 @@ impl AppDirs {
+@@ -134,8 +157,16 @@ impl AppDirs {
      /// as they are and the account folder is the one used.
      pub fn adopt_single_account(&self) -> std::io::Result<()> {
          self.adopt_single_account_with(|from, to| {
@@ -186,7 +186,7 @@ index 10c1f01..f4d6ab1 100644
          })
      }
  
-@@ -313,18 +345,28 @@ pub struct AccountDirs {
+@@ -313,18 +344,28 @@ pub struct AccountDirs {
  
  impl AccountDirs {
      pub fn ensure(&self) -> std::io::Result<()> {
@@ -225,7 +225,7 @@ index 10c1f01..f4d6ab1 100644
      }
  
      /// whatsapp-rust device identity. Deleting this database unlinks the account.
-@@ -397,6 +439,7 @@ fn restrict_directory(_path: &Path) -> std::io::Result<()> {
+@@ -397,6 +438,7 @@ fn restrict_directory(_path: &Path) -> std::io::Result<()> {
  /// `$XDG_RUNTIME_DIR` where there is one. Elsewhere the directory sits
  /// beside the state directory rather than inside it, because the state
  /// directory must not exist before an earlier name's data is adopted.
@@ -234,7 +234,7 @@ index 10c1f01..f4d6ab1 100644
      // Flatpak gives each sandbox a private runtime directory and shares only
      // this one between instances of the app.
 diff --git a/src/settings.rs b/src/settings.rs
-index 9565e7a..cc7b0d1 100644
+index 9565e7a..be1643a 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
 @@ -534,7 +534,7 @@ pub struct Settings {
@@ -446,17 +446,15 @@ index 9565e7a..cc7b0d1 100644
          Ok(())
      }
  
-@@ -969,6 +1069,18 @@ impl AccountRoster {
+@@ -969,6 +1069,16 @@ impl AccountRoster {
      }
  }
  
-+/// Reads a settings-shaped file the way this build stores them.
 +#[cfg(not(target_family = "wasm"))]
 +fn read_text(path: &Path) -> std::io::Result<String> {
 +    std::fs::read_to_string(path)
 +}
 +
-+/// Reads a settings-shaped file the way this build stores them.
 +#[cfg(target_family = "wasm")]
 +fn read_text(path: &Path) -> std::io::Result<String> {
 +    crate::file::read_to_string(path)
@@ -465,7 +463,7 @@ index 9565e7a..cc7b0d1 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1099,32 +1211,23 @@ mod tests {
+@@ -1099,32 +1209,23 @@ mod tests {
          // Files written before the window was remembered open with the
          // default size.
          let settings = Settings::default();
@@ -502,7 +500,7 @@ index 9565e7a..cc7b0d1 100644
              size: Some([1280.0, 800.0]),
              position: Some([100.0, 50.0]),
              maximized: true,
-@@ -1152,7 +1255,7 @@ mod tests {
+@@ -1152,7 +1253,7 @@ mod tests {
          assert_eq!(loaded.window_geometry(), geometry);
  
          // Without a position (Wayland) none is stored.
@@ -511,7 +509,7 @@ index 9565e7a..cc7b0d1 100644
              position: None,
              ..geometry
          });
-@@ -1327,7 +1430,7 @@ mod tests {
+@@ -1327,7 +1428,7 @@ mod tests {
      #[test]
      fn saves_through_the_writer_land_after_a_flush() {
          let dir = tempfile::tempdir().unwrap();

@@ -1,27 +1,26 @@
-From e252407a124aa6f09c5b548118fefe3ac67f99e0 Mon Sep 17 00:00:00 2001
+From 6eb4a5a317494e74a600eaabf03208a135afb178 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:23 +0000
 Subject: [PATCH 17/24] feat: split proxy into native and web twins
 
-SOCKS/HTTP proxying opens its own sockets on the desktop. Browsers
-configure proxies themselves, so the web twin keeps the ProxySetting
-shape the settings UI drives and no-ops the configure call.
+JavaScript cannot open raw tunnels and the browser's own proxy
+settings carry every connection, so the web twin keeps the setting's
+storage, parsing and redaction for parity but never dials through
+it.
 ---
- src/proxy.rs        | 584 ++------------------------------------------
+ src/proxy.rs        | 582 +-------------------------------------------
  src/proxy/native.rs | 574 +++++++++++++++++++++++++++++++++++++++++++
- src/proxy/web.rs    | 139 +++++++++++
- 3 files changed, 728 insertions(+), 569 deletions(-)
+ src/proxy/web.rs    | 132 ++++++++++
+ 3 files changed, 719 insertions(+), 569 deletions(-)
  create mode 100644 src/proxy/native.rs
  create mode 100644 src/proxy/web.rs
 
 diff --git a/src/proxy.rs b/src/proxy.rs
-index e0c4d30..8d2d91c 100644
+index e0c4d30..f10cd38 100644
 --- a/src/proxy.rs
 +++ b/src/proxy.rs
-@@ -1,574 +1,20 @@
+@@ -1,574 +1,18 @@
 -//! Proxy support for the WhatsApp connection, media, and update checks.
-+//! Opens the WhatsApp WebSocket through a proxy, and the shared HTTP agents
-+//! that use it.
  //!
 -//! The proxy comes from Settings, or from `ALL_PROXY` / `HTTPS_PROXY` when
 -//! the setting is empty. `http://`, `socks5://`, and `socks5h://` proxies
@@ -1190,10 +1189,10 @@ index 0000000..e0c4d30
 +}
 diff --git a/src/proxy/web.rs b/src/proxy/web.rs
 new file mode 100644
-index 0000000..c3758c9
+index 0000000..fbc0ec3
 --- /dev/null
 +++ b/src/proxy/web.rs
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,132 @@
 +//! Browser proxy stub: the browser's own proxy settings apply.
 +//!
 +//! Settings keeps storing and validating the value (the same parse rules, so
@@ -1202,7 +1201,6 @@ index 0000000..c3758c9
 +
 +use std::sync::RwLock;
 +
-+/// The proxy URL schemes Settings accepts.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +enum Scheme {
 +    Http,
@@ -1285,7 +1283,6 @@ index 0000000..c3758c9
 +    }
 +}
 +
-+/// The remembered setting, as Settings last saved it.
 +fn configured() -> &'static RwLock<String> {
 +    static SETTING: std::sync::OnceLock<RwLock<String>> = std::sync::OnceLock::new();
 +    SETTING.get_or_init(|| RwLock::new(String::new()))
@@ -1298,8 +1295,6 @@ index 0000000..c3758c9
 +    *configured = setting.trim().to_owned();
 +}
 +
-+/// The proxy chosen in Settings, if any. Parsed for validation; the browser
-+/// connection never dials it.
 +pub fn from_settings() -> Option<Proxy> {
 +    let setting = configured()
 +        .read()
@@ -1310,13 +1305,11 @@ index 0000000..c3758c9
 +        .flatten()
 +}
 +
-+/// The browser has no environment to read proxies from.
 +#[cfg_attr(target_family = "wasm", allow(dead_code))]
 +pub(crate) fn from_env(_host: &str) -> Option<Proxy> {
 +    None
 +}
 +
-+/// Always `None`: the browser's own proxy settings carry the connection.
 +pub fn for_whatsapp() -> Option<Proxy> {
 +    None
 +}
@@ -1329,7 +1322,6 @@ index 0000000..c3758c9
 +/// No ureq on wasm; downloads go through the browser's fetch.
 +pub fn agent() {}
 +
-+/// No reqwest on wasm.
 +pub fn reqwest_proxy() -> Option<()> {
 +    None
 +}

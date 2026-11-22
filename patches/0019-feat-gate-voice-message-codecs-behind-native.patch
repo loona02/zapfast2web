@@ -1,12 +1,11 @@
-From 93f1f1c843ecab60afd36d10361754130b3be175 Mon Sep 17 00:00:00 2001
+From ad4d79a44808a0c4a1bc4311520f47ca6c648dd7 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:44 +0000
 Subject: [PATCH 19/24] feat: gate voice message codecs behind native
 
-Voice decode (Opus/Ogg to samples) and encode run the codec stack
-in-process. The browser decodes through its own media stack; until
-that phase both answer a typed error the UI renders, instead of a
-panic that would take the page down.
+The Opus encoder and decoder link C libraries the browser build
+cannot carry. The shared module keeps the rate and level maths; the
+codecs stay native and the browser build answers "unsupported".
 ---
  src/voice.rs | 29 ++++++++++++++++++++++++++++-
  1 file changed, 28 insertions(+), 1 deletion(-)

@@ -1,20 +1,21 @@
-From 84931e6d0a6ec023033fa0145c1a7c1ac747b1e9 Mon Sep 17 00:00:00 2001
+From ce62a3bbe29cf1890e446eb941658a4dfd27f2c2 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:38:59 +0000
 Subject: [PATCH 12/24] feat: split call_audio into native and web twins
 
-The call audio devices, AEC and relink logic are rodio/fastframe-audio
-and threads. The web twin mirrors the native shapes (swap channels,
-counters, relink fields) so call UI code compiles unchanged; no pump
-runs and the channels never fire.
+The desktop converts between the engine's 16 kHz mono i16 frames and
+whatever the platform's audio system opened, with the echo canceller
+between microphone and speaker. No getUserMedia or Web Audio wiring
+exists yet, so the web twin keeps the API with empty device lists
+and streams that never deliver.
 ---
- src/call_audio.rs                    | 2238 +-------------------------
+ src/call_audio.rs                    | 2236 +-------------------------
  src/call_audio/native.rs             | 2230 +++++++++++++++++++++++++
  src/call_audio/{ => native}/chain.rs |    0
  src/call_audio/{ => native}/dump.rs  |    0
  src/call_audio/{ => native}/echo.rs  |    0
- src/call_audio/web.rs                |  166 ++
- 6 files changed, 2409 insertions(+), 2225 deletions(-)
+ src/call_audio/web.rs                |  146 ++
+ 6 files changed, 2387 insertions(+), 2225 deletions(-)
  create mode 100644 src/call_audio/native.rs
  rename src/call_audio/{ => native}/chain.rs (100%)
  rename src/call_audio/{ => native}/dump.rs (100%)
@@ -22,13 +23,11 @@ runs and the channels never fire.
  create mode 100644 src/call_audio/web.rs
 
 diff --git a/src/call_audio.rs b/src/call_audio.rs
-index 0a76cc7..2a741e8 100644
+index 0a76cc7..0cc87d7 100644
 --- a/src/call_audio.rs
 +++ b/src/call_audio.rs
-@@ -1,2230 +1,18 @@
+@@ -1,2230 +1,16 @@
 -//! Call audio: the microphone and the speaker through fastframe-audio.
-+//! Call audio: the microphone and the speaker through fastframe-audio, with
-+//! WebRTC's echo canceller between them, on the desktop.
  //!
 -//! The engine runs a 16 kHz mono clock, 960 samples to a frame, and talks in `i16`.
 -//! fastframe-audio opens whatever the platform's own audio system offers (PipeWire, PulseAudio or
@@ -4519,10 +4518,10 @@ rename from src/call_audio/echo.rs
 rename to src/call_audio/native/echo.rs
 diff --git a/src/call_audio/web.rs b/src/call_audio/web.rs
 new file mode 100644
-index 0000000..cfe31b1
+index 0000000..355db20
 --- /dev/null
 +++ b/src/call_audio/web.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,146 @@
 +//! Browser call audio: no getUserMedia or Web Audio wiring, so the device
 +//! lists are empty, opening either stream fails, and the channel types
 +//! stand so the call code compiles.
@@ -4542,7 +4541,6 @@ index 0000000..cfe31b1
 +pub struct FarEnd;
 +
 +impl FarEnd {
-+    /// A canceller that is never fed.
 +    pub fn new() -> Self {
 +        Self
 +    }
@@ -4567,18 +4565,14 @@ index 0000000..cfe31b1
 +        .collect()
 +}
 +
-+/// The microphone device list. The browser has none to offer yet.
 +pub fn microphones() -> Vec<(String, String)> {
 +    Vec::new()
 +}
 +
-+/// The speaker device list. The browser has none to offer yet.
 +pub fn speakers() -> Vec<(String, String)> {
 +    Vec::new()
 +}
 +
-+/// Why a call cannot open its audio, if it cannot. In the browser, always
-+/// the microphone: no device can be opened yet.
 +pub fn unavailable(_microphone: Option<&str>, _speaker: Option<&str>) -> Option<&'static str> {
 +    Some("microphone")
 +}
@@ -4587,15 +4581,12 @@ index 0000000..cfe31b1
 +/// the call UI's diagnostics compile; they never move.
 +pub struct AudioInput {
 +    swap: Option<async_channel::Sender<Option<String>>>,
-+    /// Set when the pump gave up on the selected device and reopened on the
-+    /// system default. No pump runs, so it never fires.
 +    pub fell_back: async_channel::Receiver<()>,
 +    /// How many readers this call's pump has opened.
 +    pub opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 +}
 +
 +impl AudioInput {
-+    /// Spawns the input pump; the channel it returns never yields.
 +    pub fn spawn(
 +        _target: Option<String>,
 +        _far_end: &FarEnd,
@@ -4613,14 +4604,12 @@ index 0000000..cfe31b1
 +        )
 +    }
 +
-+    /// Moves the stream to another device.
 +    pub fn bind(&self, target: Option<String>) {
 +        if let Some(swap) = &self.swap {
 +            let _ = swap.try_send(target);
 +        }
 +    }
 +
-+    /// Stops the stream.
 +    pub fn stop(&mut self) {
 +        self.swap = None;
 +    }
@@ -4630,21 +4619,15 @@ index 0000000..cfe31b1
 +/// counters exist so the call UI's diagnostics compile; they never move.
 +pub struct AudioOutput {
 +    swap: Option<async_channel::Sender<Option<String>>>,
-+    /// Set when the pump gave up on the selected device and reopened on the
-+    /// system default. No pump runs, so it never fires.
 +    pub fell_back: async_channel::Receiver<()>,
 +    /// How many writer streams this call's pump has opened.
 +    pub opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-+    /// How many times a stream that had been playing was restarted after it
-+    /// stopped draining.
 +    pub stalls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-+    /// How many times the sink was torn down and reopened for any reason.
 +    pub restarts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 +    relink: std::sync::Mutex<Option<crate::time::Instant>>,
 +}
 +
 +impl AudioOutput {
-+    /// Spawns the output pump; the channel it returns accepts and drops.
 +    pub fn spawn(
 +        _target: Option<String>,
 +        _far_end: &FarEnd,
@@ -4665,10 +4648,8 @@ index 0000000..cfe31b1
 +        )
 +    }
 +
-+    /// Attaches the stream to a new call, after a link change.
 +    pub fn relink(&self) {}
 +
-+    /// Whether a relink grace window is open.
 +    #[cfg_attr(target_family = "wasm", allow(dead_code))]
 +    pub(crate) fn relink_told(&self) -> bool {
 +        self.relink
@@ -4677,14 +4658,12 @@ index 0000000..cfe31b1
 +            .is_some()
 +    }
 +
-+    /// Moves the stream to another device.
 +    pub fn bind(&self, target: Option<String>) {
 +        if let Some(swap) = &self.swap {
 +            let _ = swap.try_send(target);
 +        }
 +    }
 +
-+    /// Stops the stream.
 +    pub fn stop(&mut self) {
 +        self.swap = None;
 +    }

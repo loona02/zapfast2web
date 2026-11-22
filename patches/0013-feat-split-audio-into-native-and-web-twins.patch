@@ -1,24 +1,20 @@
-From 8015e53a72cb89f2c259d03b2c4e536d33e45f44 Mon Sep 17 00:00:00 2001
+From 67ac8501aa76fb3f510e5f7cb37edd9e5ade13dc Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:19 +0000
 Subject: [PATCH 13/24] feat: split audio into native and web twins
 
-Voice messages play and record through fastframe-audio and rodio on
-the desktop. The web twin speaks the same API over MediaDevices:
-recording captures through a MediaRecorder whose take is assembled and
-decoded once at the stop, landing in an outcome the app polls (the
-browser has no thread to join), and playback decodes through the
-browser's own codecs at the context's own rate. A play request cannot
-load its bytes yet, std::fs::read fails on wasm, so it reports that
-read error until media work wires real bytes in; a simulated recorder
-lands no take, where the desktop's finishes with an error.
+The desktop plays and records voice messages through fastframe-audio
+and rodio. The web twin records through MediaRecorder with an
+AnalyserNode for the live waveform, decodes takes with
+decodeAudioData into the slot the app polls, and plays any rate
+natively so no stretched copy is needed.
 ---
  src/audio.rs                         | 1623 +-------------------------
- src/audio/native.rs                  | 1614 +++++++++++++++++++++++++
+ src/audio/native.rs                  | 1610 +++++++++++++++++++++++++
  src/audio/{ => native}/microphone.rs |    3 +-
  src/audio/{ => native}/output.rs     |    2 +-
- src/audio/web.rs                     |  737 ++++++++++++
- 5 files changed, 2367 insertions(+), 1612 deletions(-)
+ src/audio/web.rs                     |  680 +++++++++++
+ 5 files changed, 2306 insertions(+), 1612 deletions(-)
  create mode 100644 src/audio/native.rs
  rename src/audio/{ => native}/microphone.rs (99%)
  rename src/audio/{ => native}/output.rs (99%)
@@ -1658,14 +1654,10 @@ index 97435e6..3b194e9 100644
 +pub use web::*;
 diff --git a/src/audio/native.rs b/src/audio/native.rs
 new file mode 100644
-index 0000000..97435e6
+index 0000000..2e1199a
 --- /dev/null
 +++ b/src/audio/native.rs
-@@ -0,0 +1,1614 @@
-+//! Audio playback and voice-message recording.
-+//!
-+//! Input and output devices are opened on demand and released when idle.
-+
+@@ -0,0 +1,1610 @@
 +use std::collections::HashMap;
 +use std::num::NonZero;
 +use std::path::{Path, PathBuf};
@@ -3313,10 +3305,10 @@ index 1823c5e..5b1fec3 100644
          mix.configure(48_000, 2);
 diff --git a/src/audio/web.rs b/src/audio/web.rs
 new file mode 100644
-index 0000000..80929f4
+index 0000000..6284ed0
 --- /dev/null
 +++ b/src/audio/web.rs
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,680 @@
 +//! Browser voice messages: the same recording API the desktop's rodio
 +//! path offers, over the page's own audio devices.
 +//!
@@ -3342,7 +3334,6 @@ index 0000000..80929f4
 +use crate::voice;
 +use wasm_bindgen::JsCast as _;
 +
-+/// Playback states, as the message bubble shows them.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum State {
 +    Idle,
@@ -3366,7 +3357,6 @@ index 0000000..80929f4
 +        total: Duration::ZERO,
 +    };
 +
-+    /// The fraction of the message that has played, for the progress bar.
 +    pub fn fraction(&self) -> f32 {
 +        if self.total.is_zero() {
 +            0.0
@@ -3379,10 +3369,8 @@ index 0000000..80929f4
 +/// Playback speeds, in ascending order, matching the phone.
 +pub const SPEEDS: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 +
-+/// The speeds the cycle button steps through.
 +pub const CYCLED_SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
 +
-+/// The next speed in the cycle after `speed`.
 +pub fn next_cycled_speed(speed: f32) -> f32 {
 +    CYCLED_SPEEDS
 +        .iter()
@@ -3391,7 +3379,6 @@ index 0000000..80929f4
 +        .unwrap_or(CYCLED_SPEEDS[0])
 +}
 +
-+/// The nearest supported speed to `speed`.
 +pub fn supported_speed(speed: f32) -> f32 {
 +    SPEEDS
 +        .iter()
@@ -3400,26 +3387,21 @@ index 0000000..80929f4
 +        .unwrap_or(1.0)
 +}
 +
-+/// The label the speed button shows.
 +pub fn speed_label(speed: f32) -> String {
 +    format!("{speed:.2}×")
 +}
 +
-+/// One clip the browser decoded, ready to play.
 +struct Clip {
 +    message: String,
 +    buffer: web_sys::AudioBuffer,
 +    total: Duration,
 +}
 +
-+/// A decode the browser is still running, and the slot it lands in.
 +struct Decoding {
 +    message: String,
 +    slot: Arc<Mutex<Option<web_sys::AudioBuffer>>>,
 +}
 +
-+/// The page's voice-message player: an `AudioContext` that decodes once
-+/// and an `AudioBufferSourceNode` per run.
 +pub struct Player {
 +    waker: Waker,
 +    context: Option<web_sys::AudioContext>,
@@ -3460,12 +3442,10 @@ index 0000000..80929f4
 +            .ok_or_else(|| "No audio context".to_owned())
 +    }
 +
-+    /// The playback speed to use next.
 +    pub fn speed(&self) -> f32 {
 +        self.speed
 +    }
 +
-+    /// Sets the playback speed, returning the speed actually used.
 +    pub fn set_speed(&mut self, speed: f32) -> f32 {
 +        self.speed = supported_speed(speed);
 +        // A run in flight keeps its speed; the next run takes the new one.
@@ -3478,7 +3458,6 @@ index 0000000..80929f4
 +        false
 +    }
 +
-+    /// Plays or pauses `message`, decoding `path` first when it is new.
 +    pub fn toggle(&mut self, message: &str, path: &Path) -> Result<(), String> {
 +        if let Some(clip) = &self.clip
 +            && clip.message == message
@@ -3516,7 +3495,6 @@ index 0000000..80929f4
 +        Ok(())
 +    }
 +
-+    /// Starts the loaded clip at `offset` seconds, at the current speed.
 +    fn run(&mut self, offset: f64) -> Result<(), String> {
 +        let clip = self
 +            .clip
@@ -3562,7 +3540,6 @@ index 0000000..80929f4
 +        self.run(offset)
 +    }
 +
-+    /// Where playback stands, in seconds.
 +    fn position_secs(&self) -> f64 {
 +        let Some((context, _)) = self.context.as_ref().zip(self.source.as_ref()) else {
 +            return self.started_offset;
@@ -3575,7 +3552,6 @@ index 0000000..80929f4
 +            )
 +    }
 +
-+    /// Seeks the loaded clip to `fraction`.
 +    pub fn seek(&mut self, message: &str, _path: &Path, fraction: f32) -> Result<(), String> {
 +        if self
 +            .clip
@@ -3593,7 +3569,6 @@ index 0000000..80929f4
 +        self.run(offset)
 +    }
 +
-+    /// Stops playback, keeping the loaded clip for `toggle_current`.
 +    pub fn stop(&mut self) {
 +        if let Some(source) = self.source.take()
 +            && let Some(scheduled) = source.dyn_ref::<web_sys::AudioScheduledSourceNode>()
@@ -3604,12 +3579,10 @@ index 0000000..80929f4
 +        self.paused = false;
 +    }
 +
-+    /// The message whose clip is loaded, if any.
 +    pub fn current(&self) -> Option<&str> {
 +        self.clip.as_ref().map(|clip| clip.message.as_str())
 +    }
 +
-+    /// Plays or pauses the loaded clip without reading its path.
 +    pub fn toggle_current(&mut self) -> Result<(), String> {
 +        if self.source.is_some() {
 +            self.pause()
@@ -3618,22 +3591,18 @@ index 0000000..80929f4
 +        }
 +    }
 +
-+    /// Pauses for a call without losing the position.
 +    pub fn hold_paused(&mut self, _message: &str) {
 +        let _ = self.pause();
 +    }
 +
-+    /// The message whose clip just ended, once.
 +    pub fn take_finished(&mut self) -> Option<String> {
 +        self.finished.take()
 +    }
 +
-+    /// Whether anything is playing.
 +    pub fn is_playing(&self) -> bool {
 +        self.source.is_some()
 +    }
 +
-+    /// Where `message` stands, from the browser's clock.
 +    pub fn status(&self, message: &str) -> Status {
 +        let Some(clip) = &self.clip else {
 +            return Status::IDLE;
@@ -3655,14 +3624,11 @@ index 0000000..80929f4
 +        }
 +    }
 +
-+    /// The loudness bars a voice bubble shows, from the decoded clip.
 +    pub fn bars(&self, message: &str) -> Option<&[u8]> {
 +        let _ = message;
 +        None // The bars need the archive's decoded clips, which wasm has none of.
 +    }
 +
-+    /// Advances playback bookkeeping: a finished decode starts its clip,
-+    /// and a run that reached its total ends.
 +    pub fn poll(&mut self) -> Result<(), String> {
 +        if let Some(decoding) = self.decoding.take() {
 +            let buffer = crate::wasm_support::lock(&decoding.slot).take();
@@ -3697,32 +3663,25 @@ index 0000000..80929f4
 +    }
 +}
 +
-+/// Wraps bytes as the `ArrayBuffer` decode_audio_data takes.
 +fn bytes_to_array_buffer(bytes: &[u8]) -> js_sys::ArrayBuffer {
 +    let buffer = js_sys::ArrayBuffer::new(bytes.len() as u32);
 +    js_sys::Uint8Array::new(&buffer).copy_from(bytes);
 +    buffer
 +}
 +
-+/// A finished recording, or the failure that ended it.
 +type Take = Result<Vec<f32>, String>;
 +
-+/// Loudness for each recorded 50 ms segment, and when sound began.
 +#[derive(Default)]
 +struct Live {
 +    levels: Mutex<Vec<f32>>,
 +    began: std::sync::OnceLock<crate::time::Instant>,
 +}
 +
-+/// Lands a finished take in the outcome slot and wakes the app.
 +fn land(outcome: &Mutex<Option<Take>>, take: Take, waker: &Waker) {
 +    *crate::wasm_support::lock(outcome) = Some(take);
 +    waker.wake();
 +}
 +
-+/// Browser voice recorder: the microphone through `getUserMedia`, a
-+/// `MediaRecorder` capturing the take, and an `AnalyserNode` feeding the
-+/// waveform's live levels.
 +pub struct Recorder {
 +    stop: Arc<std::sync::atomic::AtomicBool>,
 +    live: Arc<Live>,
@@ -3742,7 +3701,6 @@ index 0000000..80929f4
 +        recorder
 +    }
 +
-+    /// Opens the microphone and records until `request_stop` ends the take.
 +    fn spawn(&self, waker: Waker) {
 +        let live = Arc::clone(&self.live);
 +        let stop = Arc::clone(&self.stop);
@@ -3808,8 +3766,6 @@ index 0000000..80929f4
 +                return;
 +            };
 +
-+            // The take: MediaRecorder chunks accumulate as they arrive; the
-+            // stop assembles them and decodes the whole recording once.
 +            let chunks: Arc<Mutex<Vec<web_sys::Blob>>> = Arc::default();
 +            let chunk_slot = Arc::clone(&chunks);
 +            let on_data = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::BlobEvent)>::new(
@@ -3838,8 +3794,6 @@ index 0000000..80929f4
 +                    let decode_waker = decode_waker.clone();
 +                    wasm_bindgen_futures::spawn_local(async move {
 +                        stop_stream_tracks(&decode_stream);
-+                        // Each chunk's bytes, concatenated into the one
-+                        // ArrayBuffer the decoder takes.
 +                        let mut bytes: Vec<u8> = Vec::new();
 +                        for chunk in crate::wasm_support::lock(&decode_chunks).iter() {
 +                            if let Ok(buffer) =
@@ -3868,8 +3822,6 @@ index 0000000..80929f4
 +                return;
 +            }
 +
-+            // Live levels only: the analyser watches the microphone while
-+            // the MediaRecorder captures the take.
 +            let mut levels: Vec<f32> = Vec::new();
 +            let mut buffer = vec![0.0f32; analyser.frequency_bin_count() as usize];
 +            loop {
@@ -3895,8 +3847,6 @@ index 0000000..80929f4
 +                }
 +                gloo_timers::future::TimeoutFuture::new(50).await;
 +            }
-+            // The recorder flushes its last chunk, onstop fires, and the
-+            // decode the handler spawns lands the take in the outcome.
 +            let _ = recorder.stop();
 +        });
 +    }
@@ -3906,7 +3856,6 @@ index 0000000..80929f4
 +        Self::rehearsal()
 +    }
 +
-+    /// A rehearsal recorder with no device, for demos and tests.
 +    pub fn rehearsal() -> Self {
 +        Self {
 +            stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -3916,7 +3865,6 @@ index 0000000..80929f4
 +        }
 +    }
 +
-+    /// A finished synthetic take, for tests.
 +    #[cfg(test)]
 +    pub(crate) fn recorded_fixture(samples: Vec<f32>) -> Self {
 +        let recorder = Self::rehearsal();
@@ -3933,24 +3881,19 @@ index 0000000..80929f4
 +            .map_or(Duration::ZERO, crate::time::Instant::elapsed)
 +    }
 +
-+    /// Whether sound has started to arrive.
 +    pub fn listening(&self) -> bool {
 +        self.live.began.get().is_some()
 +    }
 +
-+    /// Stops new levels from asking for a frame of their own while
-+    /// `stepped`.
 +    pub fn set_stepped(&self, stepped: bool) {
 +        self.stepped
 +            .store(stepped, std::sync::atomic::Ordering::Relaxed);
 +    }
 +
-+    /// The loudness of each 50 ms segment so far, for the waveform.
 +    pub fn levels(&self) -> Vec<f32> {
 +        crate::wasm_support::lock(&self.live.levels).clone()
 +    }
 +
-+    /// The recording failure, once the microphone answered.
 +    pub fn failure(&self) -> Option<String> {
 +        crate::wasm_support::lock(&self.outcome)
 +            .as_ref()
@@ -3960,14 +3903,10 @@ index 0000000..80929f4
 +            })
 +    }
 +
-+    /// Ends the take: the recorder stops, and the decoded samples land in
-+    /// the outcome the app polls.
 +    pub fn request_stop(&self) {
 +        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
 +    }
 +
-+    /// The finished take, once the browser's decode lands it: mono samples
-+    /// at `voice::RATE`, or the failure that ended the recording.
 +    pub fn take_outcome(&self) -> Option<Take> {
 +        crate::wasm_support::lock(&self.outcome).take()
 +    }
@@ -4006,7 +3945,6 @@ index 0000000..80929f4
 +    ))
 +}
 +
-+/// Stops every track of a microphone stream, releasing the device.
 +fn stop_stream_tracks(stream: &web_sys::MediaStream) {
 +    for track in js_sys::Array::from(&stream.get_tracks()).iter() {
 +        if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
@@ -4015,7 +3953,6 @@ index 0000000..80929f4
 +    }
 +}
 +
-+/// Resamples mono samples to the voice path's rate, linearly.
 +fn resample_to_voice_rate(samples: &[f32], from: f64) -> Vec<f32> {
 +    let to = f64::from(voice::RATE);
 +    if (from - to).abs() < 1.0 {
@@ -4038,12 +3975,10 @@ index 0000000..80929f4
 +/// the API keeps for the desktop's shape.
 +pub struct Output;
 +
-+/// Opens the shared output, which the browser always has.
 +pub fn open_output(_wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Output, String> {
 +    Ok(Output)
 +}
 +
-+/// The microphone list: the browser picks the device itself.
 +pub struct Microphone;
 +
 +/// The microphones the browser would offer. The browser's own picker

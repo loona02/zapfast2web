@@ -1,25 +1,26 @@
-From c3925f5d3d464c7ec46d9fa39113d300d058ee63 Mon Sep 17 00:00:00 2001
+From 747f11d56e9ef7ec3c964ce4be74411532daa148 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:34 +0000
 Subject: [PATCH 03/24] feat: split the opener module into native and web twins
 
-The browser has no file manager or detached launcher: links already
-work through egui's OpenUrl, which the browser intercepts as a
-navigation. The web twin answers with a clear error for local paths,
-and open_detached moves to the native twin beside open_or_reveal.
+Links and files open through the platform's own mechanism, which on
+the browser is the page itself. The desktop twin also waits for each
+way of opening the log and falls back to revealing the file, because
+xdg-open outside GNOME and KDE starts a terminal editor with no
+terminal.
 ---
  src/opener.rs        | 299 ++----------------------------------------
  src/opener/native.rs | 301 +++++++++++++++++++++++++++++++++++++++++++
- src/opener/web.rs    |  17 +++
- 3 files changed, 327 insertions(+), 290 deletions(-)
+ src/opener/web.rs    |  15 +++
+ 3 files changed, 324 insertions(+), 291 deletions(-)
  create mode 100644 src/opener/native.rs
  create mode 100644 src/opener/web.rs
 
 diff --git a/src/opener.rs b/src/opener.rs
-index d0566d8..99d475c 100644
+index d0566d8..601118e 100644
 --- a/src/opener.rs
 +++ b/src/opener.rs
-@@ -1,294 +1,13 @@
+@@ -1,294 +1,11 @@
 -//! Opens a local file whose opening must be seen to work, such as the log.
 -//!
 -//! `open::that_detached` reports success once a launcher starts, so on Linux
@@ -29,11 +30,12 @@ index d0566d8..99d475c 100644
 -//! terminal. Here each way of opening is waited for, and a failure moves on to
 -//! showing the file in its folder, so the reader always ends up somewhere, or
 -//! learns that nothing worked.
-+//! See `native` for the desktop implementation and `web` for the browser one.
++#[cfg(not(target_family = "wasm"))]
++mod native;
  
 -use std::path::Path;
 +#[cfg(not(target_family = "wasm"))]
-+mod native;
++pub use native::*;
  
 -/// Opens `path` in its default application or, failing that, shows it in its
 -/// folder. Blocks for up to a few seconds per attempt, so call it off the
@@ -46,13 +48,11 @@ index d0566d8..99d475c 100644
 -        )
 -    })
 -}
-+#[cfg(not(target_family = "wasm"))]
-+pub use native::*;
- 
--type Attempt<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
 +#[cfg(target_family = "wasm")]
 +mod web;
  
+-type Attempt<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
+-
 -/// Runs the attempts in order and stops at the first that works; if none
 -/// does, the last error explains why.
 -fn first_success(attempts: &[Attempt<'_>]) -> Result<(), String> {
@@ -632,10 +632,10 @@ index 0000000..efdbad7
 +}
 diff --git a/src/opener/web.rs b/src/opener/web.rs
 new file mode 100644
-index 0000000..d460428
+index 0000000..be6e8dc
 --- /dev/null
 +++ b/src/opener/web.rs
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,15 @@
 +//! Browser opener: links and files open through the page.
 +//!
 +//! A browser has no file manager to reveal in. Links already work through
@@ -644,12 +644,10 @@ index 0000000..d460428
 +
 +use std::path::Path;
 +
-+/// The browser cannot open local files; the button that reaches this says so.
 +pub fn open_or_reveal(path: &Path) -> Result<(), String> {
 +    Err(format!("The browser cannot open {}", path.display()))
 +}
 +
-+/// The browser opens links itself; a local path has no handler to detach.
 +pub fn open_detached(target: &std::path::Path) -> Result<(), String> {
 +    Err(format!("The browser cannot open {}", target.display()))
 +}

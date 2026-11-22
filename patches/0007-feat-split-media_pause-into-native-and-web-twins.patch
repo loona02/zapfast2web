@@ -1,24 +1,26 @@
-From 119f4b74275c9f7fb2f31ebeceecc6ef937f3f20 Mon Sep 17 00:00:00 2001
+From 7a4ef24d58b1e06b2b5cfa93a93952290e61f0f6 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:37:30 +0000
 Subject: [PATCH 07/24] feat: split media_pause into native and web twins
 
-Pausing MPRIS players while a voice message plays goes through zbus on
-the desktop. The browser has no system media transport; the web twin
-is the same no-op the trait shape needs.
+Only the desktop can pause other apps' players: Linux talks MPRIS
+directly because playerctl hides some players and fails silently on
+renamed ones, and macOS has no public API so holds do nothing there.
+A page has no other media players, so the web twin is a no-op that
+keeps the shared API.
 ---
  src/media_pause.rs        | 515 +-------------------------------------
  src/media_pause/native.rs | 510 +++++++++++++++++++++++++++++++++++++
- src/media_pause/web.rs    |  18 ++
- 3 files changed, 537 insertions(+), 506 deletions(-)
+ src/media_pause/web.rs    |  14 ++
+ 3 files changed, 532 insertions(+), 507 deletions(-)
  create mode 100644 src/media_pause/native.rs
  create mode 100644 src/media_pause/web.rs
 
 diff --git a/src/media_pause.rs b/src/media_pause.rs
-index e51a640..99d475c 100644
+index e51a640..601118e 100644
 --- a/src/media_pause.rs
 +++ b/src/media_pause.rs
-@@ -1,510 +1,13 @@
+@@ -1,510 +1,11 @@
 -//! Pauses other apps' music while ZapFast records or plays audio, and
 -//! resumes it afterwards.
 -//!
@@ -39,25 +41,24 @@ index e51a640..99d475c 100644
 -//! which left music paused. Windows uses the system media transport controls.
 -//! macOS has no public API for other apps' playback, so holds do nothing
 -//! there; ZapFast does not use the private MediaRemote framework.
-+//! See `native` for the desktop implementation and `web` for the browser one.
++#[cfg(not(target_family = "wasm"))]
++mod native;
  
 -use std::sync::mpsc;
 -use std::sync::{Mutex, MutexGuard};
 -use std::time::Duration;
 +#[cfg(not(target_family = "wasm"))]
-+mod native;
++pub use native::*;
  
 -/// Whether this platform can pause other apps' media.
 -pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
-+#[cfg(not(target_family = "wasm"))]
-+pub use native::*;
++#[cfg(target_family = "wasm")]
++mod web;
  
 -/// Keeps other apps' media paused until dropped.
 -#[must_use = "media resumes as soon as the hold is dropped"]
 -pub struct Hold(());
-+#[cfg(target_family = "wasm")]
-+mod web;
- 
+-
 -/// Pauses playing media unless another hold already did.
 -pub fn hold() -> Hold {
 -    let mut shared = shared();
@@ -1056,27 +1057,23 @@ index 0000000..e51a640
 +}
 diff --git a/src/media_pause/web.rs b/src/media_pause/web.rs
 new file mode 100644
-index 0000000..1333da0
+index 0000000..9279224
 --- /dev/null
 +++ b/src/media_pause/web.rs
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,14 @@
 +//! Browser media pause: there are no other media players on a page to
 +//! pause, so every hold is a no-op.
 +
 +use std::time::Duration;
 +
-+/// Whether the platform can pause other players. The browser cannot.
 +pub const SUPPORTED: bool = false;
 +
-+/// A held pause. Dropping it would resume the players it paused.
 +pub struct Hold(());
 +
-+/// The browser has nothing to pause.
 +pub fn hold() -> Hold {
 +    Hold(())
 +}
 +
-+/// Nothing to settle.
 +pub fn settle(_timeout: Duration) {}
 -- 
 2.39.5

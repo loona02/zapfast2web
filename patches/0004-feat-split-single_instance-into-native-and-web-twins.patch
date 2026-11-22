@@ -1,27 +1,25 @@
-From af00f8a06d588f401780f9ebcc8b12ab03168306 Mon Sep 17 00:00:00 2001
+From 336274b9a6f74dfed18f0c7b090e435b85b66f24 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:51 +0000
 Subject: [PATCH 04/24] feat: split single_instance into native and web twins
 
-One running copy per user is a desktop concept enforced through
-fastframe-instance's lock and control socket. The browser isolates
-each tab by origin and storage partition, so the web twin keeps only
-the ControlCommand enum shape and a Guard that never receives
-commands; archive storage serializes access at the storage layer
-instead.
+The desktop keeps the per-user lock and the channel a later launch
+hands its request to, and still answers the fixed port copies from
+before the lock existed. Every browser tab is its own instance, so
+the web twin only carries the shared API.
 ---
  src/single_instance.rs        | 648 +---------------------------------
  src/single_instance/native.rs | 643 +++++++++++++++++++++++++++++++++
- src/single_instance/web.rs    |  77 ++++
- 3 files changed, 729 insertions(+), 639 deletions(-)
+ src/single_instance/web.rs    |  70 ++++
+ 3 files changed, 721 insertions(+), 640 deletions(-)
  create mode 100644 src/single_instance/native.rs
  create mode 100644 src/single_instance/web.rs
 
 diff --git a/src/single_instance.rs b/src/single_instance.rs
-index e3ce88a..99d475c 100644
+index e3ce88a..601118e 100644
 --- a/src/single_instance.rs
 +++ b/src/single_instance.rs
-@@ -1,643 +1,13 @@
+@@ -1,643 +1,11 @@
 -//! One running ZapFast per user, through fastframe-instance.
 -//!
 -//! The crate holds the lock in the per-user runtime directory and serves the
@@ -31,7 +29,8 @@ index e3ce88a..99d475c 100644
 -//! reaches an older copy that is already running, and an older launch this
 -//! one. Copies from before the lock (0.15 and earlier) only know a fixed
 -//! port, which this module still answers.
-+//! See `native` for the desktop implementation and `web` for the browser one.
++#[cfg(not(target_family = "wasm"))]
++mod native;
  
 -use std::io::{Read, Write};
 -use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -39,7 +38,7 @@ index e3ce88a..99d475c 100644
 -use std::sync::{Arc, Mutex};
 -use std::time::{Duration, Instant};
 +#[cfg(not(target_family = "wasm"))]
-+mod native;
++pub use native::*;
  
 -/// Stable wire identity shared with FastsApp so upgrades surface a running
 -/// older copy before migrating its session files. On the wire every request
@@ -48,8 +47,8 @@ index e3ce88a..99d475c 100644
 -const PREFIX: &str = "fastsapp:";
 -/// What ZapFast answers a request it takes: `fastsapp:ok` on the wire.
 -const OK: &str = "ok";
-+#[cfg(not(target_family = "wasm"))]
-+pub use native::*;
++#[cfg(target_family = "wasm")]
++mod web;
  
 -/// Fixed port of copies that predate the lock. They never take it.
 -const LEGACY_PORT: u16 = 47_119;
@@ -59,9 +58,7 @@ index e3ce88a..99d475c 100644
 -const REQUEST_TIME: Duration = Duration::from_secs(1);
 -/// Time to wait for an older copy's reply.
 -const REPLY_TIME: Duration = Duration::from_secs(5);
-+#[cfg(target_family = "wasm")]
-+mod web;
- 
+-
 -pub enum Outcome {
 -    /// This process owns the instance guard.
 -    Only(Guard),
@@ -1325,31 +1322,27 @@ index 0000000..e3ce88a
 +}
 diff --git a/src/single_instance/web.rs b/src/single_instance/web.rs
 new file mode 100644
-index 0000000..549c40a
+index 0000000..14f74f2
 --- /dev/null
 +++ b/src/single_instance/web.rs
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,70 @@
 +//! Browser single instance: every browser tab is its own instance, and the
 +//! archive's OPFS storage serializes access at the storage layer instead.
 +
 +use std::path::Path;
 +use std::sync::{Arc, Mutex};
 +
-+/// What `acquire` found.
 +#[derive(Debug)]
 +pub enum Outcome {
 +    /// This process owns the instance guard.
 +    Only(Guard),
 +    /// Another instance is running and received the request.
 +    Surfaced,
-+    /// Another instance is running but could not take the request.
 +    Outdated,
 +    /// Another instance holds the lock but did not answer.
 +    Unanswered,
 +}
 +
-+/// Request from another launch: the same verbs the desktop's single-instance
-+/// guard hands the app, though no other launch can send them to a tab.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub enum ControlCommand {
 +    /// Shows or creates the window.
@@ -1382,7 +1375,6 @@ index 0000000..549c40a
 +    }
 +}
 +
-+/// A tab is always the only instance it knows about.
 +pub fn acquire(_dir: &Path, _waker: &crate::backend::Waker, _verb: &str) -> Outcome {
 +    Outcome::Only(Guard {
 +        commands: Queue::default(),
@@ -1396,13 +1388,11 @@ index 0000000..549c40a
 +    Taken,
 +    /// No copy is running.
 +    NotRunning,
-+    /// A copy is running that does not know the request.
 +    Older,
 +    /// A copy holds the slot but could not be asked.
 +    Failed(std::io::Error),
 +}
 +
-+/// There is never another copy to talk to.
 +pub fn send(_dir: &Path, _verb: &str) -> Sent {
 +    Sent::NotRunning
 +}

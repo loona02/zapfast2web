@@ -1,17 +1,16 @@
-From 2824bdd7dd4afa1440f4477aad2e47c3e7063169 Mon Sep 17 00:00:00 2001
+From c684f215db7c51e16d26669d15fc772f7d5d73f4 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:37:02 +0000
 Subject: [PATCH 05/24] feat: split updates into native and web twins
 
-Self-update replaces a binary the browser sandbox never sees; the page
-is always the latest deployed one. The web twin keeps the Release and
-DownloadState types the UI renders (they come from the same API check)
-and answers unsupported for the update actions.
+A page cannot install anything: it reloads into whatever the server
+ships. The web twin mirrors fastframe-update's types so Settings
+compiles, and every operation answers "unsupported".
 ---
- src/updates.rs        |  63 ++++----------------
- src/updates/native.rs |  61 +++++++++++++++++++
- src/updates/web.rs    | 132 ++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 205 insertions(+), 51 deletions(-)
+ src/updates.rs        |  63 +++++-----------------
+ src/updates/native.rs |  54 +++++++++++++++++++
+ src/updates/web.rs    | 120 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 186 insertions(+), 51 deletions(-)
  create mode 100644 src/updates/native.rs
  create mode 100644 src/updates/web.rs
 
@@ -92,17 +91,10 @@ index b6367d9..eb39957 100644
 +pub use web::*;
 diff --git a/src/updates/native.rs b/src/updates/native.rs
 new file mode 100644
-index 0000000..f45599a
+index 0000000..c4cb978
 --- /dev/null
 +++ b/src/updates/native.rs
-@@ -0,0 +1,61 @@
-+//! Self-update from GitHub releases, through fastframe-update.
-+//!
-+//! The crate checks for a newer release, refuses package-managed copies,
-+//! downloads and verifies the update against the publisher signature, and
-+//! hands it to a helper that installs it and rolls back if it does not start.
-+//! ZapFast keeps its names, its key, its proxy and its interface.
-+
+@@ -0,0 +1,54 @@
 +pub use fastframe_update::{
 +    CHECK_INTERVAL, DownloadState, Installation, Kind, Prepared, Release, Source, Unsupported,
 +    Updater,
@@ -159,10 +151,10 @@ index 0000000..f45599a
 +}
 diff --git a/src/updates/web.rs b/src/updates/web.rs
 new file mode 100644
-index 0000000..391e06a
+index 0000000..4378a18
 --- /dev/null
 +++ b/src/updates/web.rs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,120 @@
 +//! Browser update stub: a page cannot install anything.
 +//!
 +//! The types mirror fastframe-update's public surface one for one, so the
@@ -172,11 +164,8 @@ index 0000000..391e06a
 +
 +use std::path::PathBuf;
 +
-+/// How often the check would run; the browser never schedules one.
 +pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::MAX;
 +
-+/// A release as the listing would show it. Only `version` and `url` are ever
-+/// read by the UI.
 +#[derive(Debug, Clone, PartialEq)]
 +pub struct Release {
 +    pub version: String,
@@ -184,7 +173,6 @@ index 0000000..391e06a
 +    pub published_at: Option<String>,
 +}
 +
-+/// Where a download would come from. The browser has no mirror fallback.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 +pub enum Source {
 +    GitHub,
@@ -200,21 +188,18 @@ index 0000000..391e06a
 +    }
 +}
 +
-+/// How the running copy was installed; a page is none of these.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 +pub enum Kind {
 +    Portable,
 +    MacBundle,
 +}
 +
-+/// The running installation. A page has no executable on disk.
 +#[derive(Debug, Clone, PartialEq)]
 +pub struct Installation {
 +    pub executable: PathBuf,
 +    pub kind: Kind,
 +}
 +
-+/// A verified update waiting for a restart; never produced in the browser.
 +#[derive(Debug, Clone, PartialEq)]
 +pub struct Prepared {
 +    pub(crate) version: String,
@@ -226,7 +211,6 @@ index 0000000..391e06a
 +    }
 +}
 +
-+/// The download's progress, as the UI tracks it.
 +#[derive(Debug, Clone, Default, PartialEq)]
 +pub enum DownloadState {
 +    #[default]
@@ -240,7 +224,6 @@ index 0000000..391e06a
 +    Failed(String),
 +}
 +
-+/// Why the updater refuses to run here.
 +#[derive(Debug, Clone, Copy)]
 +pub struct Unsupported;
 +
@@ -252,7 +235,6 @@ index 0000000..391e06a
 +
 +impl std::error::Error for Unsupported {}
 +
-+/// The updater. Built, but every operation on it fails.
 +#[derive(Debug, Clone, Copy)]
 +pub struct Updater;
 +
@@ -290,8 +272,6 @@ index 0000000..391e06a
 +    }
 +}
 +
-+/// There is no updater to build in the browser; the worker's commands get
-+/// the error back through the same channel.
 +pub fn updater() -> anyhow::Result<Updater> {
 +    Ok(Updater)
 +}

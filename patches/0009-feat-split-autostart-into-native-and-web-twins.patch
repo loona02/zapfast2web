@@ -1,24 +1,25 @@
-From 3c2adf44e64aabba98c0775eb45389c745399654 Mon Sep 17 00:00:00 2001
+From 218bfe6fb7a5094e33b63a3f2115da554fee2b5d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:38:01 +0000
 Subject: [PATCH 09/24] feat: split autostart into native and web twins
 
-Login autostart writes XDG entries, SMAppAgents or Run keys; a browser
-page cannot register itself with the OS. The web twin keeps the
-LoginItem shape as a permanent None.
+The desktop registers a login item through fastframe-autostart, each
+read and change on its own thread because the platform calls can
+block and ask the person first. A page cannot register itself, so
+the web twin answers "unsupported".
 ---
  src/autostart.rs        | 145 +++-------------------------------------
  src/autostart/native.rs | 140 ++++++++++++++++++++++++++++++++++++++
- src/autostart/web.rs    |  60 +++++++++++++++++
- 3 files changed, 209 insertions(+), 136 deletions(-)
+ src/autostart/web.rs    |  57 ++++++++++++++++
+ 3 files changed, 205 insertions(+), 137 deletions(-)
  create mode 100644 src/autostart/native.rs
  create mode 100644 src/autostart/web.rs
 
 diff --git a/src/autostart.rs b/src/autostart.rs
-index 3c3436d..99d475c 100644
+index 3c3436d..601118e 100644
 --- a/src/autostart.rs
 +++ b/src/autostart.rs
-@@ -1,140 +1,13 @@
+@@ -1,140 +1,11 @@
 -//! Starting ZapFast in the tray when the person logs in, through
 -//! fastframe-autostart.
 -//!
@@ -26,22 +27,21 @@ index 3c3436d..99d475c 100644
 -//! back rather than keeping a copy that could disagree with it. Every read and
 -//! change may block (`SMAppService`, the registry, the Flatpak portal, which can
 -//! ask the person first), so each runs on a thread of its own.
-+//! See `native` for the desktop implementation and `web` for the browser one.
- 
--use std::sync::mpsc::{Receiver, TryRecvError};
 +#[cfg(not(target_family = "wasm"))]
 +mod native;
  
--use fastframe_autostart::{Autostart, Start, State};
+-use std::sync::mpsc::{Receiver, TryRecvError};
 +#[cfg(not(target_family = "wasm"))]
 +pub use native::*;
+ 
+-use fastframe_autostart::{Autostart, Start, State};
++#[cfg(target_family = "wasm")]
++mod web;
  
 -fn autostart() -> Autostart {
 -    Autostart::new("zapfast", "ZapFast")
 -}
-+#[cfg(target_family = "wasm")]
-+mod web;
- 
+-
 -/// What a finished read or change found.
 -#[derive(Debug)]
 -pub struct Outcome {
@@ -316,10 +316,10 @@ index 0000000..3c3436d
 +}
 diff --git a/src/autostart/web.rs b/src/autostart/web.rs
 new file mode 100644
-index 0000000..39e2a9d
+index 0000000..52675d2
 --- /dev/null
 +++ b/src/autostart/web.rs
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,57 @@
 +//! Browser login item: a page cannot register itself to start at login, so
 +//! Settings hides the switch and every read answers "unsupported".
 +
@@ -349,7 +349,6 @@ index 0000000..39e2a9d
 +}
 +
 +impl LoginItem {
-+    /// Reads the login item: unsupported, answered on the next poll.
 +    pub fn read(&mut self, _wake: impl Fn() + Send + 'static) {
 +        self.outcome = Some(Outcome {
 +            state: Ok(State::Unsupported),
@@ -357,7 +356,6 @@ index 0000000..39e2a9d
 +        });
 +    }
 +
-+    /// Changes the login item; the answer comes back through [`poll`].
 +    pub fn set(&mut self, _enabled: bool, _wake: impl Fn() + Send + 'static) {
 +        self.outcome = Some(Outcome {
 +            state: Ok(State::Unsupported),
@@ -365,7 +363,6 @@ index 0000000..39e2a9d
 +        });
 +    }
 +
-+    /// Returns the finished read or change, if any.
 +    pub fn poll(&mut self) -> Option<Outcome> {
 +        self.outcome.take()
 +    }

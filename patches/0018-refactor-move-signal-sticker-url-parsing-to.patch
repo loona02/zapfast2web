@@ -1,13 +1,11 @@
-From 9b07664b02e9f9e930b53192e6cf07bba70286a4 Mon Sep 17 00:00:00 2001
+From 332a8692ba9e874fc36bd2f7648b60c97f1a402a Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:34 +0000
 Subject: [PATCH 18/24] refactor: move signal sticker url parsing to
- sticker_store
 
-sticker_import is desktop-only (it reads .wastickers from disk), but
-the picker validates a pasted signal.art link on every target. The
-pure URL parsing moves to the always-compiled sticker_store; the file
-reading and import stay native.
+The importer and the store both need to recognise and parse Signal
+sticker links, so the helpers move to the store module and gain
+unit tests.
 ---
  src/backend/sticker_import.rs | 72 ++-----------------------------
  src/backend/sticker_store.rs  | 81 ++++++++++++++++++++++++++++++++++-

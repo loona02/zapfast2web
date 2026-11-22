@@ -1,24 +1,25 @@
-From dfff975ecc51e46db3fe54e046183f7d3c1b32f2 Mon Sep 17 00:00:00 2001
+From 1ed29f7814107368934e9cc115eb2a12dba5f2f0 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:37:18 +0000
 Subject: [PATCH 06/24] feat: split timestretch into native and web twins
 
-Time-stretching runs rubato on decoded samples; the decode itself is
-gated behind the media phase on wasm, so the web twin keeps the trait
-shape and answers unsupported until browser decoding lands.
+The desktop keeps the WSOLA search that compresses time while
+preserving pitch. The browser plays through its own pipeline first,
+so the web twin thins samples as the degraded path and keeps the
+shared stream API.
 ---
  src/timestretch.rs        | 566 +-------------------------------------
  src/timestretch/native.rs | 561 +++++++++++++++++++++++++++++++++++++
- src/timestretch/web.rs    |  79 ++++++
- 3 files changed, 649 insertions(+), 557 deletions(-)
+ src/timestretch/web.rs    |  77 ++++++
+ 3 files changed, 646 insertions(+), 558 deletions(-)
  create mode 100644 src/timestretch/native.rs
  create mode 100644 src/timestretch/web.rs
 
 diff --git a/src/timestretch.rs b/src/timestretch.rs
-index 9f98f85..99d475c 100644
+index 9f98f85..601118e 100644
 --- a/src/timestretch.rs
 +++ b/src/timestretch.rs
-@@ -1,561 +1,13 @@
+@@ -1,561 +1,11 @@
 -//! Pitch-preserving speed-up for voice playback.
 -//!
 -//! Playing samples faster by feeding them to the sink at a higher rate
@@ -29,12 +30,13 @@ index 9f98f85..99d475c 100644
 -//! continuation of the output are picked, and they are overlap-added back at
 -//! a smaller hop. The sink then plays the result at normal rate. A video's
 -//! sound is too long to hold that way: [`Stream`] does the same as it plays.
-+//! See `native` for the desktop implementation and `web` for the browser one.
++#[cfg(not(target_family = "wasm"))]
++mod native;
  
 -use std::collections::VecDeque;
 -use std::sync::atomic::{AtomicBool, Ordering};
 +#[cfg(not(target_family = "wasm"))]
-+mod native;
++pub use native::*;
  
 -/// Analysis frame, about 43 ms of speech at 48 kHz.
 -const FRAME: usize = 2048;
@@ -45,8 +47,8 @@ index 9f98f85..99d475c 100644
 -/// The search runs on this decimation of the signal; 8 keeps the shape of
 -/// speech while comparing far fewer samples.
 -const STEP: usize = 8;
-+#[cfg(not(target_family = "wasm"))]
-+pub use native::*;
++#[cfg(target_family = "wasm")]
++mod web;
  
 -/// Compresses mono samples by `factor` (above 1) without changing the pitch.
 -///
@@ -54,9 +56,7 @@ index 9f98f85..99d475c 100644
 -pub fn speed_up(samples: &[f32], factor: f32) -> Vec<f32> {
 -    speed_up_unless(samples, factor, &AtomicBool::new(false)).expect("never cancelled")
 -}
-+#[cfg(target_family = "wasm")]
-+mod web;
- 
+-
 -/// Like `speed_up`, but gives up with `None` as soon as `cancelled` is set,
 -/// so a compression nobody will play stops scanning a long clip.
 -pub fn speed_up_unless(samples: &[f32], factor: f32, cancelled: &AtomicBool) -> Option<Vec<f32>> {
@@ -1158,10 +1158,10 @@ index 0000000..9f98f85
 +}
 diff --git a/src/timestretch/web.rs b/src/timestretch/web.rs
 new file mode 100644
-index 0000000..9a2a09e
+index 0000000..8511c34
 --- /dev/null
 +++ b/src/timestretch/web.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,77 @@
 +//! Browser time-stretch: the WSOLA search is pure Rust and would run here,
 +//! but voice messages play through the browser's own pipeline first. Until
 +//! then, speed changes resample by dropping samples, which the voice UI
@@ -1184,7 +1184,6 @@ index 0000000..9a2a09e
 +        .collect()
 +}
 +
-+/// [`speed_up`] that can be cancelled between blocks.
 +pub fn speed_up_unless(samples: &[f32], factor: f32, cancelled: &AtomicBool) -> Option<Vec<f32>> {
 +    let factor = if factor.is_finite() {
 +        factor.max(1.0)
@@ -1202,7 +1201,6 @@ index 0000000..9a2a09e
 +    Some(out)
 +}
 +
-+/// A stream that thins its input by `factor`.
 +pub struct Stream<I> {
 +    input: I,
 +    step: usize,

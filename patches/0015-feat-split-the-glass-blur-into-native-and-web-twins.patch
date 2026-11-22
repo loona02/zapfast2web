@@ -1,27 +1,25 @@
-From c0af89fcce7ec9c3b5d7d48f943d773a3e0f2732 Mon Sep 17 00:00:00 2001
+From 034abcffcdb355697f77e8f8289ee2369141627e Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:51 +0000
 Subject: [PATCH 15/24] feat: split the glass blur into native and web twins
 
-The frosted-glass header is an OpenGL paint callback through glow, per
-rendering context. The browser canvas shares one GL context with egui
-itself, so the web twin is a no-op blur and the header draws its solid
-surface; the ui/mod.rs caption helpers (window dragging, caption
-buttons) follow the same split, as the browser has no window chrome.
+The desktop blurs through two glow passes per rendering context.
+The browser's own compositor frosts the page, so the web twin draws
+a translucent rect.
 ---
- src/ui/glass.rs        | 338 ++---------------------------------------
- src/ui/glass/native.rs | 320 ++++++++++++++++++++++++++++++++++++++
+ src/ui/glass.rs        | 335 ++---------------------------------------
+ src/ui/glass/native.rs | 320 +++++++++++++++++++++++++++++++++++++++
  src/ui/glass/web.rs    |   8 +
- src/ui/mod.rs          |  29 ++++
- 4 files changed, 370 insertions(+), 325 deletions(-)
+ src/ui/mod.rs          |  26 ++++
+ 4 files changed, 364 insertions(+), 325 deletions(-)
  create mode 100644 src/ui/glass/native.rs
  create mode 100644 src/ui/glass/web.rs
 
 diff --git a/src/ui/glass.rs b/src/ui/glass.rs
-index 3c74078..e90867e 100644
+index 3c74078..9962733 100644
 --- a/src/ui/glass.rs
 +++ b/src/ui/glass.rs
-@@ -1,330 +1,18 @@
+@@ -1,330 +1,15 @@
 -//! Frosted glass under a vibrant header: what egui has already drawn beneath
 -//! a rectangle is blurred in place, as macOS blurs content scrolling under a
 -//! toolbar. egui has no blur of its own, so this is an OpenGL paint callback
@@ -35,9 +33,6 @@ index 3c74078..e90867e 100644
 -//! writes it back, blurred at the top and easing to sharp over the bottom
 -//! `fade`, so the messages do not stop at a line. Callers keep it within
 -//! the header, as macOS does.
-+//! The desktop implementation keeps a glow program set and render targets
-+//! per context; none of that exists on the web target, where the shape is
-+//! drawn directly.
  
 -use std::sync::{Arc, Mutex};
 +#[cfg(not(target_family = "wasm"))]
@@ -706,7 +701,7 @@ index 0000000..17c2694
 +    egui::Shape::rect_filled(rect, 8.0, tint)
 +}
 diff --git a/src/ui/mod.rs b/src/ui/mod.rs
-index 9f4b177..7ad4589 100644
+index 9f4b177..e96c1f9 100644
 --- a/src/ui/mod.rs
 +++ b/src/ui/mod.rs
 @@ -898,12 +898,20 @@ fn title_strip(app: &App, ui: &mut egui::Ui) {
@@ -730,11 +725,10 @@ index 9f4b177..7ad4589 100644
  /// Makes `rect` drag the window while ZapFast draws the title bar, for the
  /// places macOS leaves to its own title bar strip: the pages, the panels at
  /// the right, and the screens over the window. Call it before the widgets
-@@ -914,6 +922,12 @@ pub(crate) fn caption_drag(ui: &mut egui::Ui, rect: egui::Rect) {
+@@ -914,6 +922,11 @@ pub(crate) fn caption_drag(ui: &mut egui::Ui, rect: egui::Rect) {
      }
  }
  
-+/// The browser build: no window chrome to manage.
 +#[cfg(target_family = "wasm")]
 +pub(crate) fn caption_drag(ui: &mut egui::Ui, rect: egui::Rect) {
 +    let _ = (ui, rect);
@@ -743,7 +737,7 @@ index 9f4b177..7ad4589 100644
  /// Where a header's own widgets go beside the caption buttons ZapFast draws
  /// (see [`caption_room`]).
  #[derive(Clone, Copy, Debug, Default, PartialEq)]
-@@ -927,6 +941,7 @@ pub(crate) struct CaptionRoom {
+@@ -927,6 +940,7 @@ pub(crate) struct CaptionRoom {
      pub top: f32,
  }
  
@@ -751,11 +745,10 @@ index 9f4b177..7ad4589 100644
  /// The room a header laid out in `rect` leaves for the caption buttons
  /// ZapFast draws over the window's top corners. Only a header that reaches
  /// a corner shares it: the buttons' room at that end, less what already
-@@ -966,6 +981,14 @@ pub(crate) fn caption_room(ctx: &egui::Context, rect: egui::Rect, min_content: f
+@@ -966,6 +980,13 @@ pub(crate) fn caption_room(ctx: &egui::Context, rect: egui::Rect, min_content: f
      }
  }
  
-+/// The browser build: no window chrome to manage.
 +#[cfg(target_family = "wasm")]
 +pub(crate) fn caption_room(ctx: &egui::Context, rect: egui::Rect, min_content: f32) -> CaptionRoom {
 +    let _ = (ctx, rect, min_content);
@@ -766,11 +759,10 @@ index 9f4b177..7ad4589 100644
  /// The caption buttons ZapFast draws, over the window's top corners and
  /// above everything else in it, and the resizable edges, while the custom
  /// title bar is on (Windows and Linux).
-@@ -1016,6 +1039,12 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
+@@ -1016,6 +1037,11 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
      fastframe_titlebar::resize(ui);
  }
  
-+/// The browser build: no window chrome to manage.
 +#[cfg(target_family = "wasm")]
 +fn window_chrome(app: &App, ui: &mut egui::Ui) {
 +    let _ = (app, ui);

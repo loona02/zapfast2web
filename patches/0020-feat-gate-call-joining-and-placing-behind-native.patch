@@ -1,18 +1,17 @@
-From f24f584ad182992a9cf61781bd0bccac68621c79 Mon Sep 17 00:00:00 2001
+From 823b97a6dcde313c2c9ca7f3be5c661eb73e95be Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:55 +0000
 Subject: [PATCH 20/24] feat: gate call joining and placing behind native
 
-join_link and place_group tokio::spawn futures holding Arc<Client>,
-which is not Send on wasm. place and answer stay ungated: they drive
-client.voip() directly without spawning. The wasm twins answer a typed
-calls-unavailable error.
+Voice and video calls need the native audio and camera pipelines,
+so placing and joining stay desktop-only. The shared call state and
+its UI are unchanged.
 ---
- src/calls.rs | 220 ++++++++++++++++++++++++++++++++++++++++++++++-----
- 1 file changed, 199 insertions(+), 21 deletions(-)
+ src/calls.rs | 214 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 193 insertions(+), 21 deletions(-)
 
 diff --git a/src/calls.rs b/src/calls.rs
-index 1c7b3db..f7ec220 100644
+index 1c7b3db..7aff292 100644
 --- a/src/calls.rs
 +++ b/src/calls.rs
 @@ -13,15 +13,21 @@
@@ -530,13 +529,11 @@ index 1c7b3db..f7ec220 100644
      /// Applies the call service's answer to a group call we started: the call is out, with the
      /// roster it rang, or it was refused.
      pub fn group_started(
-@@ -2230,7 +2378,17 @@ impl Call {
+@@ -2230,7 +2378,15 @@ impl Call {
                  {
                      roster.apply(update);
                  }
 -                self.handle = Some(Arc::new(handle));
-+                // The call handle is single-threaded on wasm; the Arc
-+                // shares it with the tasks the page's one event loop runs.
 +                #[cfg_attr(
 +                    target_family = "wasm",
 +                    expect(
@@ -549,13 +546,11 @@ index 1c7b3db..f7ec220 100644
                  log::info!(
                      "[CALL] group call started call_id={} listed={}",
                      self.call_id,
-@@ -2283,7 +2441,17 @@ impl Call {
+@@ -2283,7 +2439,15 @@ impl Call {
                  {
                      roster.apply(update);
                  }
 -                self.handle = Some(Arc::new(handle));
-+                // The call handle is single-threaded on wasm; the Arc
-+                // shares it with the tasks the page's one event loop runs.
 +                #[cfg_attr(
 +                    target_family = "wasm",
 +                    expect(
@@ -568,7 +563,7 @@ index 1c7b3db..f7ec220 100644
                  log::info!("[CALL] joined a call link call_id={}", self.call_id);
                  self.phase = CallPhase::Accepted;
                  self.became_active().or_else(|| Some(self.update()))
-@@ -2320,7 +2488,7 @@ impl Call {
+@@ -2320,7 +2484,7 @@ impl Call {
              camera_wanted: false,
              peer_video_request: None,
              began: crate::util::now(),
@@ -577,7 +572,7 @@ index 1c7b3db..f7ec220 100644
              group: None,
              join_task: None,
          }
-@@ -2576,9 +2744,19 @@ impl Call {
+@@ -2576,9 +2740,17 @@ impl Call {
              None => builder.start().await,
          };
          let handle = match accepted {
@@ -585,8 +580,6 @@ index 1c7b3db..f7ec220 100644
 +            Ok(handle) => handle,
              Err(error) => return Err(anyhow!("WhatsApp refused the answer: {error}")),
          };
-+        // The call handle is single-threaded on wasm; the Arc shares it
-+        // with the tasks the page's one event loop runs.
 +        #[cfg_attr(
 +            target_family = "wasm",
 +            expect(
@@ -598,7 +591,7 @@ index 1c7b3db..f7ec220 100644
          log::info!("[CALL] accepted call_id={}", handle.call_id());
          self.call_id = handle.call_id().to_owned();
          self.handle = Some(handle);
-@@ -3169,7 +3347,7 @@ impl Call {
+@@ -3169,7 +3341,7 @@ impl Call {
  
      /// Whether a call ringing here has rung longer than [`RING_LIMIT`]: the stanza that ended it
      /// never arrived, lost to a dropped connection or a missed event, and it is over all the same.
@@ -607,7 +600,7 @@ index 1c7b3db..f7ec220 100644
          self.phase == CallPhase::Incoming && now.saturating_duration_since(self.rang) > RING_LIMIT
      }
  
-@@ -3703,7 +3881,7 @@ mod tests {
+@@ -3703,7 +3875,7 @@ mod tests {
              .expect("the microphone channel survived the changes")
              .expect("the frames are still coming");
          // Only the rebind opened a device: the camera change never touches the audio at all.
@@ -616,7 +609,7 @@ index 1c7b3db..f7ec220 100644
          while speaker.opened_count() < 2 && started.elapsed() < std::time::Duration::from_secs(5) {
              tokio::time::sleep(std::time::Duration::from_millis(20)).await;
          }
-@@ -3885,8 +4063,8 @@ mod tests {
+@@ -3885,8 +4057,8 @@ mod tests {
      /// rebind it asked for has had a chance to happen. Returns as soon as the answer is yes, and
      /// leaves the last answer for the caller to assert on.
      async fn until(mut ready: impl FnMut() -> bool) -> bool {
@@ -627,7 +620,7 @@ index 1c7b3db..f7ec220 100644
              if ready() {
                  return true;
              }
-@@ -4758,7 +4936,7 @@ mod tests {
+@@ -4758,7 +4930,7 @@ mod tests {
              camera_wanted: false,
              peer_video_request: None,
              began: crate::util::now(),

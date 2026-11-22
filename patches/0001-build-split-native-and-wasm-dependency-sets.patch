@@ -1,20 +1,13 @@
-From 75a9fcbaa33e8671dee1792cbe5109183bb01054 Mon Sep 17 00:00:00 2001
+From 32b6c3b737994b70ee32d10904421907ea9d4fac Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:02 +0000
 Subject: [PATCH 01/24] build: split native and wasm dependency sets
 
-The browser target cannot link the desktop's C-backed stack: tokio's
-threaded runtime, tokio-websockets' TLS sockets, rusqlite's SQLCipher,
-reqwest/ureq and the fastframe desktop integrations all assume native
-threads or system libraries. wasm32-unknown-unknown has none of them.
-
-The shared section keeps what both targets use; native-only deps move
-under cfg(not(wasm)) unchanged, and the wasm section adds the browser
-replacements: eframe through the same crmne fork (glow, no persistence),
-jiff with js (dates read from JS), getrandom wasm_js, web-time for the
-clock std does not implement there, and whatsapp-rust downgraded to its
-js, sqlite-storage, voip-control features, whose MaybeSendSync and
-?Send factory traits are the library's intended browser path.
+The desktop stack links C libraries and system TLS that wasm32 has no
+answer for. Shared dependencies stay in the common section, native-only
+ones move under cfg(not(wasm)), and the wasm section switches to the
+browser replacements: eframe glow, jiff with js, getrandom wasm_js,
+web-time and whatsapp-rust's js feature set.
 ---
  Cargo.lock | 108 ++++++++++++++++++++++---------
  Cargo.toml | 185 ++++++++++++++++++++++++++++++++++++++---------------

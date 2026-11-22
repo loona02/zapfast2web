@@ -1,34 +1,14 @@
-From c9e3188f7732e3b55c0376cf8fda62b3670598ab Mon Sep 17 00:00:00 2001
+From ef24348de0842eb732cbea5e382ee9dfdda18fcd Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:41:10 +0000
 Subject: [PATCH 21/24] feat: drive WhatsApp from the browser backend
 
-The wasm backend stops being a stub. The same protocol library the
-desktop worker runs now sits behind the same Backend interface, on the
-page's own event loop: a spawned local task owns a Bot whose transport
-is the browser's WebSocket (WHATSAPP_WEB_WS_URLS, first answer wins,
-callbacks bridged onto the library's async_channel events, RFC 6455
-close codes as the disconnect reasons), whose store is the library's
-wasm SQLite build, whose HTTP client is the page's fetch with
-redirect: manual exactly as the core's media-origin validation wants,
-and whose runtime spawns, sleeps and yields through
-wasm-bindgen-futures (spawn_blocking runs inline: the wasm build
-expects its hosts to do that).
-
-The pairing QR arrives as the first thing a fresh install sees: the
-link events map onto the same Event::Link statuses the app already
-draws, QR first, with the native camera deep link prefix. The desktop
-commands the Bot itself answers (Reconnect, Unlink through logout,
-Shutdown) reach it; every other command waits for the archive, which
-the browser build does not have, so the interface keeps its offline
-look exactly as the desktop does while its archive is locked.
-
-The Waker repaints through the app's egui::Context instead of a
-condvar: the web crate installs the runner's context once, and a waker
-with no window (a worker) stays silent. wasm_support holds the
-runtime, the fetch client, the console logger and the shared lock
-helper as a child of this module, so the patch carries everything it
-needs.
+The browser backend runs the same protocol library the desktop
+worker drives, on the page's event loop: a spawn-local task owns the
+Bot, the device store is SQLite on the OPFS sahpool VFS, and the QR
+and link states map onto the events the app already draws. Commands
+other than the link ones wait for the archive, which the browser
+build does not have.
 ---
  src/backend.rs                     |  45 ++-
  src/backend/worker.rs              |  13 +-
@@ -37,10 +17,10 @@ needs.
  src/backend/worker/link_preview.rs |   2 +-
  src/backend/worker/prefetch.rs     |   3 +-
  src/backend/worker/sticker_pace.rs |   3 +-
- src/backend_web.rs                 | 566 +++++++++++++++++++++++++++++
- src/lib.rs                         |   5 +
+ src/backend_web.rs                 | 544 +++++++++++++++++++++++++++++
+ src/lib.rs                         |   2 +
  src/wasm_support.rs                | 171 +++++++++
- 10 files changed, 790 insertions(+), 23 deletions(-)
+ 10 files changed, 765 insertions(+), 23 deletions(-)
  create mode 100644 src/backend_web.rs
  create mode 100644 src/wasm_support.rs
 
@@ -301,10 +281,10 @@ index 011bf3e..1fe0d1d 100644
  const PER_TICK: usize = 2;
 diff --git a/src/backend_web.rs b/src/backend_web.rs
 new file mode 100644
-index 0000000..85b46f3
+index 0000000..8af0a8d
 --- /dev/null
 +++ b/src/backend_web.rs
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,544 @@
 +//! The browser backend: the same protocol library the desktop worker
 +//! drives, on the page's own event loop.
 +//!
@@ -406,7 +386,6 @@ index 0000000..85b46f3
 +        }
 +    }
 +
-+    /// A disconnected backend and event sender for demos and tests.
 +    pub fn detached() -> (Self, std::sync::mpsc::Sender<Event>) {
 +        let (event_tx, event_rx) = std::sync::mpsc::channel();
 +        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel::<Command>();
@@ -421,8 +400,6 @@ index 0000000..85b46f3
 +        )
 +    }
 +
-+    /// True while the backend holds no connection: before the first
-+    /// link, after an unlink, and in every demo.
 +    pub fn is_offline(&self) -> bool {
 +        self.offline
 +    }
@@ -445,12 +422,10 @@ index 0000000..85b46f3
 +        self.startup.take()
 +    }
 +
-+    /// Asks the backend to quit.
 +    pub fn request_shutdown(&mut self) {
 +        let _ = self.commands.send(Command::Shutdown);
 +    }
 +
-+    /// Stops the backend at once.
 +    pub fn shutdown(&mut self) {
 +        let _ = self.commands.send(Command::Shutdown);
 +    }
@@ -462,7 +437,6 @@ index 0000000..85b46f3
 +        true
 +    }
 +
-+    /// Drains the event queue.
 +    pub fn poll(&self) -> Vec<Event> {
 +        let mut events = Vec::new();
 +        while let Ok(event) = self.events.try_recv() {
@@ -471,7 +445,6 @@ index 0000000..85b46f3
 +        events
 +    }
 +
-+    /// A backend that records commands for tests.
 +    #[cfg(test)]
 +    pub(crate) fn recording() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Command>) {
 +        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -487,7 +460,6 @@ index 0000000..85b46f3
 +        )
 +    }
 +
-+    /// A backend that records commands for tests and takes an event feed.
 +    #[cfg(test)]
 +    pub(crate) fn recording_with_events() -> (
 +        Self,
@@ -525,7 +497,6 @@ index 0000000..85b46f3
 +    let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
 +    let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
 +
-+    // Worker events become app events and repaint through the waker.
 +    let wake = waker.clone();
 +    let on_message = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
 +        move |event: web_sys::MessageEvent| {
@@ -543,8 +514,6 @@ index 0000000..85b46f3
 +    worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 +    on_message.forget();
 +
-+    // App commands become wire commands; the rest waits for the archive
-+    // to give the worker its answers.
 +    let forward = async move {
 +        while let Some(command) = command_rx.recv().await {
 +            let wire = match command {
@@ -582,9 +551,6 @@ index 0000000..85b46f3
 +        .unwrap_or(false)
 +}
 +
-+/// The bridge loop: one Bot per account, link events out, link commands
-+/// in. Everything else the archive would answer stays unanswered; the
-+/// browser build has no archive.
 +async fn run(
 +    dirs: crate::paths::AccountDirs,
 +    events: std::sync::mpsc::Sender<Event>,
@@ -761,16 +727,12 @@ index 0000000..85b46f3
 +
 +    use super::{Event, LinkStatus};
 +
-+    /// A backend event, as it crosses the worker boundary.
 +    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 +    #[serde(tag = "type", rename_all = "snake_case")]
 +    pub enum WireEvent {
-+        /// The link state changed.
 +        Link { state: WireLink },
 +    }
 +
-+    /// A link state, in plain fields the page maps onto
-+    /// [`LinkStatus`].
 +    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 +    #[serde(tag = "state", rename_all = "snake_case")]
 +    pub enum WireLink {
@@ -843,8 +805,6 @@ index 0000000..85b46f3
 +    }
 +
 +    impl WireEvent {
-+        /// Maps an app event onto the wire, or `None` when the wire does not
-+        /// carry that kind yet.
 +        pub fn from_event(event: &Event) -> Option<Self> {
 +            match event {
 +                Event::Link(state) => Some(Self::Link {
@@ -854,7 +814,6 @@ index 0000000..85b46f3
 +            }
 +        }
 +
-+        /// Maps the wire back onto an app event.
 +        pub fn into_event(self) -> Event {
 +            match self {
 +                Self::Link { state } => Event::Link(state.into()),
@@ -862,7 +821,6 @@ index 0000000..85b46f3
 +        }
 +    }
 +
-+    /// A command from the page, as it crosses the worker boundary.
 +    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 +    #[serde(tag = "type", rename_all = "snake_case")]
 +    pub enum WireCommand {
@@ -872,16 +830,13 @@ index 0000000..85b46f3
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 6be3414..f600bc2 100644
+index 6be3414..d80bed6 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -78,3 +78,8 @@ pub mod video;
+@@ -78,3 +78,5 @@ pub mod video;
  pub mod video_rate;
  pub mod voice;
  pub mod wallpaper;
-+/// The wasm host pieces the protocol library needs: a spawn-local
-+/// runtime, a fetch HTTP client, the console logger and the shared
-+/// lock helper.
 +#[cfg(target_family = "wasm")]
 +pub mod wasm_support;
 diff --git a/src/wasm_support.rs b/src/wasm_support.rs

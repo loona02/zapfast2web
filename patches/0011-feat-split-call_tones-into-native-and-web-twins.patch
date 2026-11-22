@@ -1,24 +1,25 @@
-From 7bb11ef7d663a69b8edcaf4026432b96530732bc Mon Sep 17 00:00:00 2001
+From de867a047df81ef3542ecadb4a98d81d98a82b7f Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:38:40 +0000
 Subject: [PATCH 11/24] feat: split call_tones into native and web twins
 
-Call tones play through the audio stack's PCM path on the desktop. The
-web twin keeps the Tones shape; no pump runs on wasm, so nothing fires
-until browser audio arrives.
+The tones are synthesised rather than bundled: Pidgin ships no call
+sounds to reuse, the ringback follows the ETSI 425 Hz cadence and
+the ringtone keeps the two-bell one. The browser has no tone output
+yet, so the web twin tracks what would play without playing it.
 ---
  src/call_tones.rs        | 304 ++-------------------------------------
  src/call_tones/native.rs | 299 ++++++++++++++++++++++++++++++++++++++
- src/call_tones/web.rs    |  40 ++++++
- 3 files changed, 348 insertions(+), 295 deletions(-)
+ src/call_tones/web.rs    |  38 +++++
+ 3 files changed, 345 insertions(+), 296 deletions(-)
  create mode 100644 src/call_tones/native.rs
  create mode 100644 src/call_tones/web.rs
 
 diff --git a/src/call_tones.rs b/src/call_tones.rs
-index 435b432..99d475c 100644
+index 435b432..601118e 100644
 --- a/src/call_tones.rs
 +++ b/src/call_tones.rs
-@@ -1,299 +1,13 @@
+@@ -1,299 +1,11 @@
 -//! The tones a call makes on this side: the ringback heard while the peer's phone rings, and the
 -//! ringtone of an incoming call.
 -//!
@@ -36,18 +37,19 @@ index 435b432..99d475c 100644
 -//! on a thread of its own, so opening the device never waits on the interface thread. Each tone
 -//! fades in and out within its cycle, and stopping fades the volume down first, so neither end
 -//! clicks. Tests and demos never open a device: [`Tones`] only keeps track of what would play.
-+//! See `native` for the desktop implementation and `web` for the browser one.
++#[cfg(not(target_family = "wasm"))]
++mod native;
  
 -use std::f32::consts::TAU;
 -use std::num::NonZero;
 -use std::time::Duration;
 +#[cfg(not(target_family = "wasm"))]
-+mod native;
++pub use native::*;
  
 -use rodio::Source as _;
 -use rodio::buffer::SamplesBuffer;
-+#[cfg(not(target_family = "wasm"))]
-+pub use native::*;
++#[cfg(target_family = "wasm")]
++mod web;
  
 -/// The rate the tones are rendered at.
 -const RATE: u32 = 48_000;
@@ -75,9 +77,7 @@ index 435b432..99d475c 100644
 -/// doubling up to the longest with each failure.
 -const RETRY: Duration = Duration::from_secs(1);
 -const RETRY_LONGEST: Duration = Duration::from_secs(30);
-+#[cfg(target_family = "wasm")]
-+mod web;
- 
+-
 -/// A tone a call plays.
 -#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub enum Tone {
@@ -634,16 +634,15 @@ index 0000000..435b432
 +}
 diff --git a/src/call_tones/web.rs b/src/call_tones/web.rs
 new file mode 100644
-index 0000000..d92d280
+index 0000000..720d599
 --- /dev/null
 +++ b/src/call_tones/web.rs
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,38 @@
 +//! Browser call tones: the Web Audio path lands with calls; for now tones
 +//! stay silent, tracked but never played.
 +
 +use std::time::Duration;
 +
-+/// One ringback cycle, as the call UI's timing expects.
 +pub const RINGTONE_CYCLE: Duration = Duration::from_secs(3);
 +
 +/// A tone a call plays.
@@ -662,7 +661,6 @@ index 0000000..d92d280
 +}
 +
 +impl Tones {
-+    /// `audible` is ignored: the browser has no tone output yet.
 +    pub fn new(_audible: bool) -> Self {
 +        Self::default()
 +    }
