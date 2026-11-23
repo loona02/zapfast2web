@@ -1,4 +1,4 @@
-From ad4d79a44808a0c4a1bc4311520f47ca6c648dd7 Mon Sep 17 00:00:00 2001
+From 0289504553452b7e5ed6bfea9549e184b63f5e92 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:44 +0000
 Subject: [PATCH 19/24] feat: gate voice message codecs behind native
@@ -113,5 +113,5 @@ index 3a2fb09..478c84b 100644
          eprintln!(
              "{} samples ({:.2} s), loudness {:.3}, in {:?}; bars {:?}",
 -- 
-2.39.5
+2.47.3
 

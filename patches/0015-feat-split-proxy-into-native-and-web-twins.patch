@@ -1,7 +1,7 @@
-From 6eb4a5a317494e74a600eaabf03208a135afb178 Mon Sep 17 00:00:00 2001
+From eef470f1b79cabab8709569c29623ce6f7cc5944 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:23 +0000
-Subject: [PATCH 17/24] feat: split proxy into native and web twins
+Subject: [PATCH 15/24] feat: split proxy into native and web twins
 
 JavaScript cannot open raw tunnels and the browser's own proxy
 settings carry every connection, so the web twin keeps the setting's
@@ -1326,5 +1326,5 @@ index 0000000..fbc0ec3
 +    None
 +}
 -- 
-2.39.5
+2.47.3
 

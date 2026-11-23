@@ -1,4 +1,4 @@
-From 2dd994982f391f785ebd3e0606c6910e64e683dc Mon Sep 17 00:00:00 2001
+From 9e9f9a43567e361727913b62dc6a98220f84646a Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:41:30 +0000
 Subject: [PATCH 22/24] feat: wire the app to the platform twins on wasm
@@ -9,11 +9,11 @@ decode, dispatched from the tick that polls the outcome slot. The
 emoji plugin stays off because loading its fonts reads the clock,
 which wasm does not implement.
 ---
- src/app.rs | 383 +++++++++++++++++++++++++++++++++++++++++++++--------
- 1 file changed, 329 insertions(+), 54 deletions(-)
+ src/app.rs | 382 +++++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 328 insertions(+), 54 deletions(-)
 
 diff --git a/src/app.rs b/src/app.rs
-index 9521d93..bb7ad69 100644
+index 9521d93..cd1a7ab 100644
 --- a/src/app.rs
 +++ b/src/app.rs
 @@ -3,9 +3,10 @@
@@ -746,7 +746,7 @@ index 9521d93..bb7ad69 100644
          // The playback bar, the recording light and the waveform only show
          // progress, so they step while a screen reader is attached.
          let stepped = crate::motion::screen_reader_attached(ctx);
-@@ -11365,34 +11571,49 @@ impl App {
+@@ -11365,34 +11571,48 @@ impl App {
          let Some(chat) = self.open_chat.clone() else {
              return;
          };
@@ -756,7 +756,6 @@ index 9521d93..bb7ad69 100644
 +        {
 +            recorder.request_stop();
 +            self.decoding_voice.push((chat, recorder));
-+            return;
 +        }
 +        #[cfg(not(target_family = "wasm"))]
          match recorder.finish() {
@@ -819,7 +818,7 @@ index 9521d93..bb7ad69 100644
      fn recording_failed(&mut self, error: &str) {
          // Microphone errors name only the device and its stream, never what
          // was said, so the log keeps them for bug reports (#382).
-@@ -11856,7 +12077,10 @@ impl App {
+@@ -11856,7 +12076,10 @@ impl App {
          }
          for account in &mut self.accounts {
              if account.settings_dirty {
@@ -830,7 +829,7 @@ index 9521d93..bb7ad69 100644
              }
          }
      }
-@@ -11878,7 +12102,8 @@ impl App {
+@@ -11878,7 +12101,8 @@ impl App {
          for account in &mut self.accounts {
              account.backend.wait_for_shutdown(deadline);
          }
@@ -840,7 +839,7 @@ index 9521d93..bb7ad69 100644
      }
  
      /// Stores the open chat's unsent text, which otherwise only moves into
-@@ -12106,12 +12331,14 @@ enum ClipboardPaste {
+@@ -12106,12 +12330,14 @@ enum ClipboardPaste {
      },
  }
  
@@ -855,7 +854,7 @@ index 9521d93..bb7ad69 100644
  impl ClipboardReader {
      fn files(&self) -> Result<Vec<PathBuf>, String> {
          #[cfg(target_os = "linux")]
-@@ -12144,7 +12371,7 @@ fn native_clipboard_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
+@@ -12144,7 +12370,7 @@ fn native_clipboard_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
          .lines()
          .filter(|line| !line.is_empty() && !line.starts_with('#'))
          .filter_map(|line| {
@@ -864,7 +863,7 @@ index 9521d93..bb7ad69 100644
              if url.host_str().is_some_and(|host| host != "localhost") {
                  return None;
              }
-@@ -12189,7 +12416,7 @@ mod native_clipboard_tests {
+@@ -12189,7 +12415,7 @@ mod native_clipboard_tests {
          let root = tempfile::tempdir().unwrap();
          let path = root.path().join("clipboard photo ✓.png");
          std::fs::write(&path, b"fixture").unwrap();
@@ -873,7 +872,7 @@ index 9521d93..bb7ad69 100644
          let bytes = format!(
              "# copied files\r\n{uri}\r\n\r\nhttps://example.com/image.png\r\nfile://remote/share/image.png\r\n"
          );
-@@ -12250,11 +12477,14 @@ fn clipboard_contents(
+@@ -12250,11 +12476,14 @@ fn clipboard_contents(
  }
  
  /// The clipboard's text, if it holds any.
@@ -888,7 +887,7 @@ index 9521d93..bb7ad69 100644
  fn clipboard_files() -> Result<Vec<PathBuf>, String> {
      let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
      clipboard
-@@ -12264,6 +12494,8 @@ fn clipboard_files() -> Result<Vec<PathBuf>, String> {
+@@ -12264,6 +12493,8 @@ fn clipboard_files() -> Result<Vec<PathBuf>, String> {
  }
  
  /// Clipboard image as width, height, and straight-alpha RGBA.
@@ -897,7 +896,7 @@ index 9521d93..bb7ad69 100644
  fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
      let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
      let image = clipboard.get_image().map_err(|error| error.to_string())?;
-@@ -12278,6 +12510,7 @@ fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
+@@ -12278,6 +12509,7 @@ fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
  /// The handle stays open: on X11 the copying process serves the data, and
  /// dropping arboard's last handle leaves the image only to a clipboard
  /// manager, if there is one.
@@ -905,7 +904,7 @@ index 9521d93..bb7ad69 100644
  fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), String> {
      thread_local! {
          static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> =
-@@ -12298,6 +12531,47 @@ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), Strin
+@@ -12298,6 +12530,47 @@ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), Strin
      })
  }
  
@@ -953,7 +952,7 @@ index 9521d93..bb7ad69 100644
  impl Delivery {
      /// Whether an outgoing message is still pending.
      pub fn in_flight(self) -> bool {
-@@ -12379,6 +12653,7 @@ fn is_user_input(event: &egui::Event) -> bool {
+@@ -12379,6 +12652,7 @@ fn is_user_input(event: &egui::Event) -> bool {
  /// xdg-activation request, and Hyprland focuses the window for it when
  /// `misc:focus_on_activate` is on, as Omarchy sets it: a window in a special
  /// workspace then opens that workspace over what the user is doing (#530).
@@ -961,7 +960,7 @@ index 9521d93..bb7ad69 100644
  fn hyprland(signature: bool, desktop: Option<&str>) -> bool {
      signature
          && desktop.is_some_and(|desktop| {
-@@ -15843,7 +16118,7 @@ mod tests {
+@@ -15843,7 +16117,7 @@ mod tests {
          let (release, gate) = std::sync::mpsc::channel::<()>();
          let gate = std::sync::Mutex::new(gate);
          let (written, writes) = std::sync::mpsc::channel();
@@ -970,7 +969,7 @@ index 9521d93..bb7ad69 100644
              gate.lock().unwrap().recv().unwrap();
              written
                  .send((path.to_owned(), contents.to_vec(), access))
-@@ -15857,7 +16132,7 @@ mod tests {
+@@ -15857,7 +16131,7 @@ mod tests {
          assert!(app.files.flush(Duration::from_secs(10)));
          let (path, contents, access) = writes.try_recv().expect("written after the flush");
          assert_eq!(path, app.dirs.settings_file());
@@ -980,5 +979,5 @@ index 9521d93..bb7ad69 100644
          assert_eq!(saved["check_for_updates"], false);
      }
 -- 
-2.39.5
+2.47.3
 

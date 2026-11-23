@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash build-essential clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev python3-pip
+          apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash build-essential clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev python3-pip
           git config --global user.name 'zapfast-web CI'
           git config --global user.email 'ci@localhost'
 

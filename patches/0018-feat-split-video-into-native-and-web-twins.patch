@@ -1,7 +1,7 @@
-From 6b78acf3f1177097ea382a7cb9fa38065ba388d9 Mon Sep 17 00:00:00 2001
+From 0d6dfb90ed2d49f07ba433fcdb80429ed1ca8a35 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:41 +0000
-Subject: [PATCH 14/24] feat: split video into native and web twins
+Subject: [PATCH 18/24] feat: split video into native and web twins
 
 The desktop demuxes the MP4, decodes H.264 with openh264 and the AAC
 track with symphonia, and the audio's position steers the clock. No
@@ -4567,5 +4567,5 @@ index 0000000..99350c4
 +    }
 +}
 -- 
-2.39.5
+2.47.3
 

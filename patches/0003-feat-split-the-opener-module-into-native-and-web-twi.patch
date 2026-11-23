@@ -1,4 +1,4 @@
-From 747f11d56e9ef7ec3c964ce4be74411532daa148 Mon Sep 17 00:00:00 2001
+From 65d4bdb251f61e991a1b99ff8320411772feee61 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:34 +0000
 Subject: [PATCH 03/24] feat: split the opener module into native and web twins
@@ -652,5 +652,5 @@ index 0000000..be6e8dc
 +    Err(format!("The browser cannot open {}", target.display()))
 +}
 -- 
-2.39.5
+2.47.3
 

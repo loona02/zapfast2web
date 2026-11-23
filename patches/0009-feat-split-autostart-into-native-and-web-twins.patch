@@ -1,4 +1,4 @@
-From 218bfe6fb7a5094e33b63a3f2115da554fee2b5d Mon Sep 17 00:00:00 2001
+From 8736b48ceb86538ec0447ced9340abee7f44cb8b Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:38:01 +0000
 Subject: [PATCH 09/24] feat: split autostart into native and web twins
@@ -378,5 +378,5 @@ index 0000000..52675d2
 +    }
 +}
 -- 
-2.39.5
+2.47.3
 

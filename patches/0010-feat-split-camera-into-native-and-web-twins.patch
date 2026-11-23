@@ -1,4 +1,4 @@
-From 98b78b5842ab407467b4f9fa3fe76c06e31eec74 Mon Sep 17 00:00:00 2001
+From e29f1605cae7b46118c2373a479239b23bd5f6c5 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:38:20 +0000
 Subject: [PATCH 10/24] feat: split camera into native and web twins
@@ -2229,5 +2229,5 @@ index 0000000..6169ed6
 +    (even(size.0 as f64 * scale), even(size.1 as f64 * scale))
 +}
 -- 
-2.39.5
+2.47.3
 

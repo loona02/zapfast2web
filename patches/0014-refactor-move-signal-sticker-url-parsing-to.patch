@@ -1,7 +1,7 @@
-From 332a8692ba9e874fc36bd2f7648b60c97f1a402a Mon Sep 17 00:00:00 2001
+From 9347c2b0e895cf819fa36b20262671227b389f76 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:34 +0000
-Subject: [PATCH 18/24] refactor: move signal sticker url parsing to
+Subject: [PATCH 14/24] refactor: move signal sticker url parsing to
 
 The importer and the store both need to recognise and parse Signal
 sticker links, so the helpers move to the store module and gain
@@ -291,5 +291,5 @@ index 9f7de2a..7ffe109 100644
              && ui.input(|input| input.key_pressed(Key::Enter))
              && !app.sticker_link.trim().is_empty();
 -- 
-2.39.5
+2.47.3
 

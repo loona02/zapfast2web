@@ -1,4 +1,4 @@
-From 336274b9a6f74dfed18f0c7b090e435b85b66f24 Mon Sep 17 00:00:00 2001
+From 4672911b03380cd78e9da338ec57aad79a5e462f Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:51 +0000
 Subject: [PATCH 04/24] feat: split single_instance into native and web twins
@@ -1397,5 +1397,5 @@ index 0000000..14f74f2
 +    Sent::NotRunning
 +}
 -- 
-2.39.5
+2.47.3
 

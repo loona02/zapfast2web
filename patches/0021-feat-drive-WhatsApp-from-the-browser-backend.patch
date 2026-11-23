@@ -1,4 +1,4 @@
-From ef24348de0842eb732cbea5e382ee9dfdda18fcd Mon Sep 17 00:00:00 2001
+From c7e9fbed08eab7c3300f6ed69b7c70a4380da531 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:41:10 +0000
 Subject: [PATCH 21/24] feat: drive WhatsApp from the browser backend
@@ -1017,5 +1017,5 @@ index 0000000..22e46cb
 +    }
 +}
 -- 
-2.39.5
+2.47.3
 

@@ -1,4 +1,4 @@
-From 32b6c3b737994b70ee32d10904421907ea9d4fac Mon Sep 17 00:00:00 2001
+From 110975131b084d7cc0cf7943a1c65ba011af05f4 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:02 +0000
 Subject: [PATCH 01/24] build: split native and wasm dependency sets
@@ -632,5 +632,5 @@ index 5bc03e8..c7d7beb 100644
  # crmne/egui apps-0.36.2, shared with Spotifast, RekordFlash and TonePush: egui
  # 0.36.2 with right-to-left shaping and glyph clusters from crmne/zapfast#144
 -- 
-2.39.5
+2.47.3
 

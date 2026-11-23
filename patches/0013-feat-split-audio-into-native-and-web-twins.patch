@@ -1,4 +1,4 @@
-From 67ac8501aa76fb3f510e5f7cb37edd9e5ade13dc Mon Sep 17 00:00:00 2001
+From f88a92391567a628a451082d164225a8ccf0bc4d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:19 +0000
 Subject: [PATCH 13/24] feat: split audio into native and web twins
@@ -13,8 +13,8 @@ natively so no stretched copy is needed.
  src/audio/native.rs                  | 1610 +++++++++++++++++++++++++
  src/audio/{ => native}/microphone.rs |    3 +-
  src/audio/{ => native}/output.rs     |    2 +-
- src/audio/web.rs                     |  680 +++++++++++
- 5 files changed, 2306 insertions(+), 1612 deletions(-)
+ src/audio/web.rs                     |  684 +++++++++++
+ 5 files changed, 2310 insertions(+), 1612 deletions(-)
  create mode 100644 src/audio/native.rs
  rename src/audio/{ => native}/microphone.rs (99%)
  rename src/audio/{ => native}/output.rs (99%)
@@ -3305,10 +3305,10 @@ index 1823c5e..5b1fec3 100644
          mix.configure(48_000, 2);
 diff --git a/src/audio/web.rs b/src/audio/web.rs
 new file mode 100644
-index 0000000..6284ed0
+index 0000000..5fbd941
 --- /dev/null
 +++ b/src/audio/web.rs
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,684 @@
 +//! Browser voice messages: the same recording API the desktop's rodio
 +//! path offers, over the page's own audio devices.
 +//!
@@ -3794,8 +3794,12 @@ index 0000000..6284ed0
 +                    let decode_waker = decode_waker.clone();
 +                    wasm_bindgen_futures::spawn_local(async move {
 +                        stop_stream_tracks(&decode_stream);
++                        let chunks = crate::wasm_support::lock(&decode_chunks)
++                            .iter()
++                            .cloned()
++                            .collect::<Vec<_>>();
 +                        let mut bytes: Vec<u8> = Vec::new();
-+                        for chunk in crate::wasm_support::lock(&decode_chunks).iter() {
++                        for chunk in chunks {
 +                            if let Ok(buffer) =
 +                                wasm_bindgen_futures::JsFuture::from(chunk.array_buffer()).await
 +                                && let Ok(buffer) = buffer.dyn_into::<js_sys::ArrayBuffer>()
@@ -3990,5 +3994,5 @@ index 0000000..6284ed0
 +    )])
 +}
 -- 
-2.39.5
+2.47.3
 

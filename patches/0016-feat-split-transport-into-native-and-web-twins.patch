@@ -1,4 +1,4 @@
-From 7bb75d8972a90644ae72246c9de523d7dcf6faee Mon Sep 17 00:00:00 2001
+From 748c061511ce89a9ebf05c18f9ccf3b08fac5437 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:40:04 +0000
 Subject: [PATCH 16/24] feat: split transport into native and web twins
@@ -913,5 +913,5 @@ index 0000000..f239ccb
 +    }
 +}
 -- 
-2.39.5
+2.47.3
 

@@ -1,7 +1,7 @@
-From 034abcffcdb355697f77e8f8289ee2369141627e Mon Sep 17 00:00:00 2001
+From 339cc83c1190a7820cebd720d16629ed613e4c89 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:51 +0000
-Subject: [PATCH 15/24] feat: split the glass blur into native and web twins
+Subject: [PATCH 17/24] feat: split the glass blur into native and web twins
 
 The desktop blurs through two glow passes per rendering context.
 The browser's own compositor frosts the page, so the web twin draws
@@ -772,5 +772,5 @@ index 9f4b177..e96c1f9 100644
  mod idle_tests {
      use super::*;
 -- 
-2.39.5
+2.47.3
 

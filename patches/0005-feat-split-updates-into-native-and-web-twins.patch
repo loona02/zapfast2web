@@ -1,4 +1,4 @@
-From c684f215db7c51e16d26669d15fc772f7d5d73f4 Mon Sep 17 00:00:00 2001
+From ba2f60c9c6766b9e8717fbc347966e4e70cbefc4 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:37:02 +0000
 Subject: [PATCH 05/24] feat: split updates into native and web twins
@@ -276,5 +276,5 @@ index 0000000..4378a18
 +    Ok(Updater)
 +}
 -- 
-2.39.5
+2.47.3
 

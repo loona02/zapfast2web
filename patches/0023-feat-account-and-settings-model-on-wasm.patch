@@ -1,4 +1,4 @@
-From 69959bb0c56fbc0d9220ca259a694fd038b5e130 Mon Sep 17 00:00:00 2001
+From 10abb60811e6b8c47a128b4b12817f37731900c7 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:41:49 +0000
 Subject: [PATCH 23/24] feat: account and settings model on wasm
@@ -519,5 +519,5 @@ index 9565e7a..be1643a 100644
              theme: ThemeChoice::Messages,
              check_for_updates: false,
 -- 
-2.39.5
+2.47.3
 

@@ -1,4 +1,4 @@
-From 8598170efa20e63efd5e2f4c7fe38ee93d6c15ff Mon Sep 17 00:00:00 2001
+From 0ae9af3a042e8d4b38fff78c0c9a1d3e435df09b Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:22 +0000
 Subject: [PATCH 02/24] feat: make the crate graph compile on every target
@@ -1519,5 +1519,5 @@ index 9918b64..544860b 100644
              custom.sync(Some(&path), &waker);
          }
 -- 
-2.39.5
+2.47.3
 

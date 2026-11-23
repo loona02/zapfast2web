@@ -1,4 +1,4 @@
-From 2dbac9644ab9b720455565678fbf94da809ac9b6 Mon Sep 17 00:00:00 2001
+From 49a404e2ddea146ee583f0de84fe400dfd27db9a Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:42:09 +0000
 Subject: [PATCH 24/24] fix: unblock startup and first paint on wasm
@@ -264,5 +264,5 @@ index d51b5a5..d1c9bc1 100644
  fn titlebar_preview_id() -> egui::Id {
      egui::Id::new("titlebar-preview")
 -- 
-2.39.5
+2.47.3
 
