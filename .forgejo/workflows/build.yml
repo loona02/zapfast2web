@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           cd source
           # The container's git (2.39) cannot check out the zero-padded submodule pin, and a shallow clone would not carry an old pin
-          git clone --quiet https://github.com/crmne/zapfast.git vendor/zapfast
+          git clone --progress https://github.com/crmne/zapfast.git vendor/zapfast 2>&1
           pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
           git -C vendor/zapfast checkout --quiet "$pin"
 

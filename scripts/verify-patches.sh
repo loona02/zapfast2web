@@ -30,11 +30,11 @@ if [ -n "$(git -C "$submodule" status --porcelain)" ] \
 fi
 
 git -C "$submodule" checkout --quiet --detach "$pin"
-git -C "$submodule" am --quiet "$@"
+git -C "$submodule" am "$@"
 echo "series applied on top of $(printf '%s' "$pin" | cut -c1-10):"
 
 if cargo check --manifest-path "$submodule/Cargo.toml" \
-  --target wasm32-unknown-unknown --lib --locked --quiet; then
+  --target wasm32-unknown-unknown --lib --locked; then
   echo "cargo check (wasm32-unknown-unknown, lib, locked): OK"
 else
   echo "cargo check (wasm32-unknown-unknown, lib, locked) failed" >&2
