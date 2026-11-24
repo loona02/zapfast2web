@@ -8,8 +8,10 @@ E2E decryption, runs in your browser; a Cloudflare Worker on the free plan
 only delivers notification metadata (web push, ntfy) while the app is closed.
 Single-user: you deploy your own worker, nobody else's.
 
-Status: scaffold. Nothing talks to WhatsApp yet. The worker (Rust) deploys
-and serves a placeholder page.
+Status: the app links to WhatsApp for real. The worker serves the app
+itself, pairing shows a QR, and text messages, receipts, and history sync
+run in the browser over an encrypted archive. Voice messages and calls stay
+desktop-only for now.
 
 ## Development setup
 
