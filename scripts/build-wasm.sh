@@ -43,4 +43,22 @@ if [ "$outdir" = "pkg" ]; then
   cp "$outdir/zapfast_web.d.ts" "$outdir/zapfast.d.ts"
 fi
 
+cap=$((25 * 1024 * 1024))
+for wasm in "$outdir"/zapfast_web_bg.wasm "$outdir"/zapfast_bg.wasm; do
+  [ -f "$wasm" ] || continue
+  if command -v wasm-opt >/dev/null 2>&1; then
+    tmp="$wasm.opt"
+    if wasm-opt "$wasm" -Oz --strip-debug --strip-producers -o "$tmp" 2>/dev/null; then
+      mv "$tmp" "$wasm"
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  size=$(stat -c %s "$wasm")
+  if [ "$size" -ge "$cap" ]; then
+    echo "$wasm is $size bytes, over the 25 MiB asset cap" >&2
+    exit 1
+  fi
+done
+
 echo "built web/$outdir"

@@ -47,4 +47,8 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "06da5ee2b
 winit = { git = "https://github.com/crmne/winit", rev = "dc09323e032a405a8a165aeda9ceb48b3251cebd" }
 
 [profile.release]
-opt-level = 2
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
