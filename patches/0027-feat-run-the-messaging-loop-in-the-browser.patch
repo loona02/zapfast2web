@@ -1,0 +1,1573 @@
+From af42be766622de931c3254db55b6d73af4e76bf3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <moonlighthowling666@duck.com>
+Date: Tue, 24 Nov 2026 02:37:12 +0000
+Subject: [PATCH 3/3] feat: run the messaging loop in the browser
+
+Open the message archive over the sahpool after the device store, and
+drive the live message, receipt, and history-sync events the desktop
+worker answers, with the SendText, MarkRead, LoadChat, and read-sync
+commands the interface sends. The wire module grows the commands and
+events both halves map by hand, and the web crate's worker host
+forwards the new commands. Minimal first pass: no polls, stickers,
+pins, or contact writes; group receipts land with the second pass.
+---
+ src/backend.rs           |    2 +-
+ src/backend/read_sync.rs |    2 +-
+ src/backend_web.rs       | 1415 +++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 1411 insertions(+), 8 deletions(-)
+
+diff --git a/src/backend.rs b/src/backend.rs
+index 0838014..dc065af 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -23,7 +23,7 @@ use crate::paths::AccountDirs;
+ pub(crate) mod picture_edit;
+ 
+ // Re-exported so the picker can detect pasted Signal pack links.
+-mod read_sync;
++pub(crate) mod read_sync;
+ // Message classification and history parsing the desktop worker and the
+ // browser backend both drive; the sibling `bot_replies` module rides with
+ // it, and `worker` keeps its own platform halves.
+diff --git a/src/backend/read_sync.rs b/src/backend/read_sync.rs
+index 5c8a96a..a717339 100644
+--- a/src/backend/read_sync.rs
++++ b/src/backend/read_sync.rs
+@@ -12,7 +12,7 @@ use crate::model::ChatId;
+ /// The archive owns the durable queue; this only limits work on the connection.
+ #[derive(Default)]
+ #[cfg_attr(target_family = "wasm", allow(dead_code))]
+-pub(super) struct ReadSync {
++pub(crate) struct ReadSync {
+     /// Chat, position, and whether the write marks the chat read.
+     in_flight: Option<(ChatId, i64, bool)>,
+     retry_at: Option<Instant>,
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index 8af0a8d..89aed07 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -17,12 +17,22 @@
+ //! interface keeps its offline-mode look until then, as the desktop
+ //! does while its archive is locked.
+ 
++use std::str::FromStr as _;
+ use std::sync::{Arc, OnceLock};
+ 
+ use wasm_bindgen::JsCast as _;
+ 
+-use super::{Command, Event, LinkStatus};
++use super::classify::{
++    classify, context_of, ensure_message_secret, forwarded_of, parse_history, recorded_mention_ids,
++    thumbnail_of,
++};
++use super::{Command, Event, LinkStatus, read_sync::ReadSync};
++use crate::model::{Chat, ChatKind, Contact, Delivery, MentionRef, Message};
+ use crate::time::Instant;
++use whatsapp_rust::prelude::wa;
++use whatsapp_rust::prelude::{MessageBuilderExt as _, MessageExt as _};
++use whatsapp_rust::wacore_binary::jid::JidExt as _;
++use whatsapp_rust::waproto::buffa::Message as _;
+ 
+ /// The one context every waker of this page repaints through. The web
+ /// crate installs it once the WebRunner exists; until then, and in a
+@@ -81,7 +91,7 @@ impl Backend {
+         if let Some(bridged) = worker_bridge(&waker) {
+             return bridged;
+         }
+-        let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
++        let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+         let (event_tx, event_rx) = std::sync::mpsc::channel();
+         let (startup, started) = tokio::sync::oneshot::channel();
+         let shutdown_waker = waker.clone();
+@@ -89,7 +99,7 @@ impl Backend {
+             if started.await.is_err() {
+                 return;
+             }
+-            run(dirs, event_tx, &mut command_rx, shutdown_waker).await;
++            run(dirs, event_tx, command_rx, shutdown_waker).await;
+         });
+         Self {
+             commands: command_tx,
+@@ -233,6 +243,15 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+                 Command::Reconnect => Some(wire::WireCommand::Reconnect),
+                 Command::Unlink => Some(wire::WireCommand::Unlink),
+                 Command::Shutdown => Some(wire::WireCommand::Shutdown),
++                Command::SendText { chat, text, .. } => {
++                    Some(wire::WireCommand::SendText { chat, text })
++                }
++                Command::MarkRead { chat, receipts } => {
++                    Some(wire::WireCommand::MarkRead { chat, receipts })
++                }
++                Command::LoadChat { chat, before } => {
++                    Some(wire::WireCommand::LoadChat { chat, before })
++                }
+                 _ => None,
+             };
+             if let Some(wire) = wire
+@@ -264,10 +283,969 @@ fn worker_constructor(window: &web_sys::Window) -> bool {
+         .unwrap_or(false)
+ }
+ 
++/// The loop's own state: the archive plus what the handlers read.
++///
++/// The native worker carries this on its `Worker`; the browser backend has
++/// no worker struct, so the loop state rides beside it with the same
++/// posture: the archive is disposable only through failure, identities are
++/// remembered when the protocol library states them, and every handler
++/// mirrors the native path with the parts the first pass keeps (no polls,
++/// stickers, pins, or contact writes).
++struct LoopState {
++    archive: crate::archive::Archive,
++    events: std::sync::mpsc::Sender<Event>,
++    waker: Waker,
++    commands: tokio::sync::mpsc::UnboundedSender<Command>,
++    me_pn: Option<String>,
++    me_lid: Option<String>,
++    me_name: Option<String>,
++    contacts: std::collections::HashMap<String, Contact>,
++    lid_to_pn: std::collections::HashMap<String, String>,
++    read_sync: ReadSync,
++    syncing: bool,
++}
++
++impl LoopState {
++    fn new(
++        archive: crate::archive::Archive,
++        events: std::sync::mpsc::Sender<Event>,
++        waker: Waker,
++        commands: tokio::sync::mpsc::UnboundedSender<Command>,
++    ) -> Self {
++        let me_pn = archive.meta("me_pn").ok().flatten();
++        let me_lid = archive.meta("me_lid").ok().flatten();
++        let me_name = archive.meta("me_name").ok().flatten();
++        let lid_to_pn = archive.lids().unwrap_or_default().into_iter().collect();
++        let contacts = archive
++            .contacts()
++            .unwrap_or_default()
++            .into_iter()
++            .map(|contact| (contact.id.clone(), contact))
++            .collect();
++        Self {
++            archive,
++            events,
++            waker,
++            commands,
++            me_pn,
++            me_lid,
++            me_name,
++            contacts,
++            lid_to_pn,
++            read_sync: ReadSync::default(),
++            syncing: false,
++        }
++    }
++
++    fn emit(&self, event: Event) {
++        if self.events.send(event).is_ok() {
++            self.waker.wake();
++        }
++    }
++
++    fn me(&self) -> String {
++        self.me_pn
++            .clone()
++            .or_else(|| self.me_lid.clone())
++            .unwrap_or_else(|| "me".to_owned())
++    }
++
++    fn is_me(&self, id: &str) -> bool {
++        self.me_pn.as_deref() == Some(id) || self.me_lid.as_deref() == Some(id)
++    }
++
++    fn canonical_str(&self, id: &str) -> String {
++        match whatsapp_rust::prelude::Jid::from_str(id) {
++            Ok(jid) => self.canonical(&jid),
++            Err(_) => id.to_owned(),
++        }
++    }
++
++    fn canonical(&self, jid: &whatsapp_rust::prelude::Jid) -> String {
++        if jid.is_lid()
++            && let Some(pn) = self.lid_to_pn.get(jid.user_base())
++        {
++            let pn = format!("{pn}@s.whatsapp.net");
++            return if self.is_me(&pn) { self.me() } else { pn };
++        }
++        let id = jid.to_non_ad_string();
++        if self.is_me(&id) {
++            return self.me();
++        }
++        id
++    }
++
++    fn jid_of(id: &str) -> Option<whatsapp_rust::prelude::Jid> {
++        whatsapp_rust::prelude::Jid::from_str(id).ok()
++    }
++
++    fn name_for(&self, id: &str) -> Option<String> {
++        if self.is_me(id) || id == self.me() {
++            return Some("You".to_owned());
++        }
++        if let Some(name) = self
++            .contacts
++            .get(id)
++            .and_then(|contact| contact.full_name.as_deref())
++            .filter(|name| !name.is_empty())
++        {
++            return Some(name.to_owned());
++        }
++        crate::model::phone_of(id).map(crate::util::phone)
++    }
++
++    fn chat_name(&self, id: &str, push_name: Option<&str>) -> String {
++        if id == self.me() {
++            return "You".to_owned();
++        }
++        if let Some(name) = self
++            .contacts
++            .get(id)
++            .and_then(|contact| contact.full_name.clone())
++            .filter(|name| !name.is_empty())
++        {
++            return name;
++        }
++        if let Some(digits) = crate::model::phone_of(id) {
++            return crate::util::phone(digits);
++        }
++        if let Some(name) = push_name
++            .filter(|name| !name.is_empty())
++            .or_else(|| self.contacts.get(id)?.push_name.as_deref())
++        {
++            return format!("~{name}");
++        }
++        // Fallback chat name from a phone number or bare id.
++        match crate::model::phone_of(id) {
++            Some(digits) => crate::util::phone(digits),
++            None if ChatKind::from_id(id) == ChatKind::Group => String::new(),
++            None => id.split('@').next().unwrap_or(id).to_owned(),
++        }
++    }
++
++    fn ensure_chat(&mut self, id: &str, push_name: Option<&str>) {
++        match self.archive.chat(id) {
++            Ok(Some(chat)) => {
++                // A group keeps its name; a direct chat may improve.
++                let keeps =
++                    chat.kind == ChatKind::Group || (chat.is_channel() && !chat.name.is_empty());
++                if !keeps {
++                    let name = self.chat_name(id, push_name);
++                    if name != chat.name {
++                        let _ = self.archive.rename_chat(id, &name);
++                    }
++                }
++            }
++            Ok(None) => {
++                let name = self.chat_name(id, push_name);
++                if self.archive.ensure_chat(id, &name).is_err() {
++                    log::warn!("could not create a chat");
++                }
++            }
++            Err(_error) => log::warn!("could not read a chat"),
++        }
++    }
++
++    fn mentions_of(&self, raw: &[String]) -> Vec<MentionRef> {
++        raw.iter()
++            .filter_map(|jid| {
++                if jid == crate::mentions::ALL_ID {
++                    return Some(crate::mentions::everyone_ref());
++                }
++                let user = jid.split('@').next()?.to_owned();
++                if user.is_empty() {
++                    return None;
++                }
++                Some(MentionRef {
++                    user,
++                    id: self.canonical_str(jid),
++                })
++            })
++            .collect()
++    }
++
++    fn quoted_of(
++        &self,
++        base: &whatsapp_rust::prelude::wa::Message,
++    ) -> Option<crate::model::Quoted> {
++        let context = context_of(base)?;
++        let id = context.stanza_id.clone().filter(|id| !id.is_empty())?;
++        let sender = context
++            .participant
++            .as_deref()
++            .map(|participant| self.canonical_str(participant))
++            .unwrap_or_default();
++        let (summary, labelled, _listed) = context
++            .quoted_message
++            .as_option()
++            .map(|quoted| {
++                let base = quoted.get_base_message();
++                let content = classify(quoted);
++                (
++                    content
++                        .as_ref()
++                        .map(crate::model::Content::summary)
++                        .unwrap_or_default(),
++                    content.as_ref().map(crate::model::Content::labelled),
++                    self.mentions_of(&recorded_mention_ids(base)),
++                )
++            })
++            .unwrap_or_default();
++        Some(crate::model::Quoted {
++            labelled,
++            chat: context
++                .remote_jid
++                .as_deref()
++                .map(|chat| self.canonical_str(chat)),
++            sender_name: self.name_for(&sender),
++            id,
++            sender,
++            summary,
++            mentions: Vec::new(),
++        })
++    }
++
++    /// Canonical mention ids of a row already stored.
++    fn polish(&self, message: &mut Message) {
++        if let Some(quoted) = message.quoted.as_mut() {
++            if let Some(chat) = quoted.chat.as_mut() {
++                *chat = self.canonical_str(chat);
++            }
++            let sender = self.canonical_str(&quoted.sender);
++            if let Some(name) = self.name_for(&sender) {
++                quoted.sender_name = Some(name);
++            }
++            quoted.sender = sender;
++        }
++        for mention in &mut message.mentions {
++            mention.id = self.canonical_str(&mention.id);
++        }
++    }
++
++    fn polish_chat(&self, chat: &mut Chat) {
++        chat.labels = self.archive.chat_labels(&chat.id).unwrap_or_default();
++    }
++
++    fn emit_chats(&mut self) {
++        match self.archive.chats() {
++            Ok(mut chats) => {
++                chats.retain(|chat| chat.last.is_some() || self.canonical_str(&chat.id) == chat.id);
++                for chat in &mut chats {
++                    self.polish_chat(chat);
++                }
++                self.emit(Event::Chats(chats));
++                self.emit(Event::Drafts(self.archive.drafts().unwrap_or_default()));
++            }
++            Err(error) => log::warn!("could not list chats: {error}"),
++        }
++    }
++
++    fn emit_chat(&self, id: &str) {
++        if let Ok(Some(mut chat)) = self.archive.chat(id) {
++            self.polish_chat(&mut chat);
++            self.emit(Event::ChatUpdated(Box::new(chat)));
++        }
++    }
++
++    fn emit_message(&self, chat: &str, id: &str) {
++        if let Ok(Some(mut message)) = self.archive.message(chat, id) {
++            self.polish(&mut message);
++            self.emit(Event::MessageUpdated(Box::new(message)));
++        }
++    }
++
++    fn emit_contacts(&self) {
++        self.emit(Event::Contacts(self.contacts.values().cloned().collect()));
++    }
++
++    fn me_event(&self) -> Event {
++        Event::Me {
++            id: self.me(),
++            lid: self.me_lid.clone(),
++            name: self.me_name.clone(),
++            about: None,
++        }
++    }
++
++    fn remember_identity(
++        &mut self,
++        pn: Option<whatsapp_rust::prelude::Jid>,
++        lid: Option<whatsapp_rust::prelude::Jid>,
++        name: Option<String>,
++    ) {
++        if let Some(pn) = pn {
++            let pn = pn.to_non_ad_string();
++            let _ = self.archive.set_meta("me_pn", &pn);
++            self.me_pn = Some(pn);
++        }
++        if let Some(lid) = lid {
++            let lid = lid.to_non_ad_string();
++            let _ = self.archive.set_meta("me_lid", &lid);
++            self.me_lid = Some(lid);
++        }
++        if let Some(name) = name.filter(|name| !name.is_empty()) {
++            let _ = self.archive.set_meta("me_name", &name);
++            self.me_name = Some(name);
++        }
++        if self.me_pn.is_some() || self.me_lid.is_some() {
++            let event = self.me_event();
++            self.emit(event);
++        }
++    }
++
++    fn predates_removal(&self, chat: &str, timestamp: i64) -> bool {
++        self.archive
++            .removal_point(chat)
++            .ok()
++            .flatten()
++            .is_some_and(|through| timestamp <= through)
++    }
++
++    fn message_was_removed(&self, chat: &str, id: &str) -> bool {
++        self.archive.message_removed(chat, id).unwrap_or(true)
++    }
++
++    /// Minimal ingest of a live message: classify, row, file, notify.
++    fn ingest(
++        &mut self,
++        message: &std::sync::Arc<whatsapp_rust::prelude::wa::Message>,
++        info: &whatsapp_rust::types::message::MessageInfo,
++    ) {
++        if info.source.chat.is_status_broadcast() {
++            return;
++        }
++        let chat = self.canonical(&info.source.chat);
++        let from_me = info.source.is_from_me;
++        let sender = if from_me {
++            self.me()
++        } else {
++            self.canonical(&info.source.sender)
++        };
++        let push_name = (!info.push_name.is_empty()).then(|| info.push_name.clone());
++        let base = message.get_base_message();
++        let Some(mut content) = classify(message) else {
++            return;
++        };
++        // A live location the phone keeps moving carries a notice.
++        if let crate::model::Content::PhoneOnly { live_location, .. } = &mut content
++            && info.media_type == Some(whatsapp_rust::types::message::EncMediaType::LiveLocation)
++        {
++            *live_location = true;
++        }
++        let quoted = self.quoted_of(base);
++        let mentions = self.mentions_of(&recorded_mention_ids(base));
++        let row = Message {
++            id: info.id.to_string(),
++            chat: chat.clone(),
++            sender,
++            sender_name: if from_me {
++                None
++            } else {
++                push_name.as_ref().map(ToString::to_string)
++            },
++            from_me,
++            timestamp: info.timestamp.timestamp(),
++            content,
++            status: if from_me {
++                Delivery::Sent
++            } else {
++                Delivery::None
++            },
++            delivered_at: None,
++            read_at: None,
++            quoted,
++            reactions: Vec::new(),
++            history_order: None,
++            edited: false,
++            mentions,
++            forwarded: forwarded_of(base),
++            thumbnail: thumbnail_of(base),
++        };
++        self.archive_message(row, Some(message.encode_to_vec()), push_name.as_deref());
++    }
++
++    /// The tail of the native archive_message: guards, insert, unread, notify.
++    fn archive_message(&mut self, message: Message, raw: Option<Vec<u8>>, push_name: Option<&str>) {
++        if self.predates_removal(&message.chat, message.timestamp)
++            || self.message_was_removed(&message.chat, &message.id)
++        {
++            return;
++        }
++        let chat = message.chat.clone();
++        self.ensure_chat(&chat, if message.from_me { None } else { push_name });
++        let existing = self.archive.message(&chat, &message.id).ok().flatten();
++        let is_new = existing.is_none();
++        let mut message = message;
++        if let Some(existing) = &existing {
++            message.content.keep_local_paths(&existing.content);
++        }
++        if let Err(error) = self.archive.insert_message(&message, raw.as_deref()) {
++            log::warn!("could not store a message: {error}");
++            return;
++        }
++        let unread = is_new
++            && !message.from_me
++            && self
++                .archive
++                .read_through(&chat)
++                .ok()
++                .flatten()
++                .is_none_or(|through| message.timestamp >= through);
++        if unread {
++            let _ = self.archive.bump_unread(&chat);
++        } else if message.from_me
++            && matches!(
++                message.status,
++                Delivery::Sent | Delivery::Delivered | Delivery::Read | Delivery::Played
++            )
++        {
++            let _ = self.archive.mark_read_to(&chat, &message.id);
++        }
++        let mut stored = self
++            .archive
++            .message(&chat, &message.id)
++            .ok()
++            .flatten()
++            .unwrap_or(message);
++        self.polish(&mut stored);
++        let incoming = (unread && !self.syncing).then(|| stored.clone());
++        self.emit(Event::Messages {
++            chat: chat.clone(),
++            messages: vec![stored],
++            older: false,
++            complete: false,
++        });
++        self.emit_chat(&chat);
++        if let Some(message) = incoming {
++            self.emit(Event::Incoming {
++                chat,
++                message: Box::new(message),
++            });
++        }
++    }
++
++    /// Minimal on_receipt: statuses for 1:1 chats, self reads for ours.
++    fn on_receipt(&mut self, receipt: &whatsapp_rust::types::events::Receipt) {
++        use whatsapp_rust::types::presence::ReceiptType;
++        let chat = self.canonical(&receipt.source.chat);
++        let status = match receipt.r#type {
++            ReceiptType::Delivered | ReceiptType::Inactive => Delivery::Delivered,
++            ReceiptType::Read => Delivery::Read,
++            ReceiptType::Played => Delivery::Played,
++            ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
++                let played = receipt.r#type == ReceiptType::PlayedSelf;
++                for id in &receipt.message_ids {
++                    // Only an incoming message the phone read is marked.
++                    if let Ok(Some(message)) = self.archive.message(&chat, id)
++                        && !message.from_me
++                    {
++                        let _ = self.archive.mark_read_to(&chat, id);
++                        if played {
++                            match self.archive.mark_played(&chat, id) {
++                                Ok(true) => self.emit_message(&chat, id),
++                                Ok(false) => {}
++                                Err(error) => {
++                                    log::warn!("could not store a played voice message: {error}")
++                                }
++                            }
++                        }
++                    }
++                }
++                self.emit_chat(&chat);
++                return;
++            }
++            // Own-device delivery counts as read only in the self chat.
++            ReceiptType::Sender if chat == self.me() => Delivery::Read,
++            _ => return,
++        };
++        if ChatKind::from_id(&chat) == ChatKind::Group {
++            // Group per-recipient receipts land with the pass-2 polish.
++            self.emit_chat(&chat);
++            return;
++        }
++        let at = receipt.timestamp.timestamp();
++        let mut newest = 0;
++        for id in &receipt.message_ids {
++            match self.archive.set_status(&chat, id, status, at) {
++                Ok(true) => {
++                    self.emit_message(&chat, id);
++                }
++                Ok(false) => {}
++                Err(_error) => log::warn!("could not file a receipt"),
++            }
++            if let Ok(Some(message)) = self.archive.message(&chat, id) {
++                newest = newest.max(message.timestamp);
++            }
++        }
++        // Read receipts advance all earlier messages.
++        if status >= Delivery::Read
++            && newest > 0
++            && let Ok(ids) = self.archive.advance_statuses(&chat, newest, status, at)
++        {
++            for id in ids {
++                self.emit_message(&chat, &id);
++            }
++        }
++        self.emit_chat(&chat);
++    }
++
++    /// Minimal on_history_sync: parse, upsert chats, file messages.
++    fn on_history_sync(&mut self, lazy: &whatsapp_rust::types::events::LazyHistorySync) {
++        let on_demand = lazy.peer_data_request_session_id().is_some();
++        if !on_demand {
++            self.syncing = true;
++            self.emit(Event::Syncing(true));
++            if let Some(progress) = lazy.progress() {
++                self.emit(Event::SyncProgress(progress.min(100)));
++            }
++        }
++        let compressed = lazy.compressed_bytes().clone();
++        let parsed = match parse_history(&compressed) {
++            Ok(parsed) => parsed,
++            Err(error) => {
++                self.emit(Event::Error(error));
++                return;
++            }
++        };
++        // A chunk without progress is the last one the phone plans to send;
++        // one at 100 says so explicitly. Either way the sync is over.
++        let finished = !on_demand && lazy.progress().is_none_or(|progress| progress >= 100);
++        if finished {
++            self.syncing = false;
++            self.emit(Event::Syncing(false));
++        }
++        for chat in parsed.chats {
++            self.file_history_chat(chat);
++        }
++        if !self.syncing {
++            self.emit_chats();
++        }
++    }
++
++    fn file_history_chat(&mut self, mut chat: super::classify::ParsedChat) {
++        let id = self.canonical_str(&chat.id);
++        if id.ends_with("@broadcast") {
++            return;
++        }
++        let existing = self.archive.chat(&id).ok().flatten();
++        if let Some(through) = self.archive.removal_point(&id).ok().flatten() {
++            chat.messages.retain(|message| message.timestamp > through);
++            if existing.is_none() && chat.messages.is_empty() {
++                return;
++            }
++        }
++        let metadata_or_new = existing.is_none() || chat.name.is_some();
++        if metadata_or_new {
++            let name = match chat.name {
++                Some(name) if ChatKind::from_id(&id) == ChatKind::Group => name,
++                _ => existing
++                    .as_ref()
++                    .map_or_else(|| self.chat_name(&id, None), |chat| chat.name.clone()),
++            };
++            let mut row = Chat::new(id.clone(), name);
++            row.last_activity = chat.last_activity;
++            row.unread = existing.as_ref().map_or(0, |existing| existing.unread);
++            row.archived = chat
++                .archived
++                .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.archived));
++            row.pinned_at = chat
++                .pinned_at
++                .unwrap_or_else(|| existing.as_ref().map_or(0, |row| row.pinned_at));
++            row.pinned = chat.pinned_at.map_or_else(
++                || existing.as_ref().is_some_and(|row| row.pinned),
++                |when| when > 0,
++            );
++            row.muted_until = chat
++                .muted_until
++                .unwrap_or_else(|| existing.as_ref().and_then(|row| row.muted_until));
++            row.locked = chat
++                .locked
++                .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.locked));
++            if self.archive.upsert_chat(&row).is_err() {
++                log::warn!("could not store a chat");
++                return;
++            }
++        }
++        let group = ChatKind::from_id(&id) == ChatKind::Group;
++        for message in chat.messages {
++            let sender = if message.from_me {
++                self.me()
++            } else {
++                message
++                    .sender
++                    .as_deref()
++                    .map(|sender| self.canonical_str(sender))
++                    .unwrap_or_else(|| id.clone())
++            };
++            let reactions = message
++                .reactions
++                .into_iter()
++                .map(|(who, from_me, emoji)| crate::model::Reaction {
++                    sender: if from_me {
++                        self.me()
++                    } else {
++                        who.as_deref()
++                            .map(|who| self.canonical_str(who))
++                            .unwrap_or_else(|| id.clone())
++                    },
++                    from_me,
++                    emoji,
++                })
++                .collect();
++            let read = matches!(message.status, Delivery::Read | Delivery::Played);
++
++            let delivered_at = message
++                .receipts
++                .iter()
++                .filter_map(|receipt| receipt.receipt_timestamp)
++                .min()
++                .filter(|_| !group && (read || message.status == Delivery::Delivered));
++            let read_at = message
++                .receipts
++                .iter()
++                .filter_map(|receipt| receipt.read_timestamp)
++                .min()
++                .filter(|_| !group && read);
++            let mut quoted = message.quoted;
++            if let Some(quoted) = quoted.as_mut() {
++                let sender = self.canonical_str(&quoted.sender);
++                quoted.sender_name = self.name_for(&sender);
++                quoted.sender = sender;
++            }
++            let mentions = message
++                .mentions
++                .iter()
++                .map(|jid| MentionRef {
++                    user: jid.split('@').next().unwrap_or_default().to_owned(),
++                    id: self.canonical_str(jid),
++                })
++                .collect();
++            let row = Message {
++                id: message.id,
++                chat: id.clone(),
++                sender,
++                sender_name: if message.from_me {
++                    None
++                } else {
++                    message.push_name
++                },
++                from_me: message.from_me,
++                timestamp: message.timestamp,
++                content: message.content,
++                status: message.status,
++                delivered_at,
++                read_at,
++                quoted,
++                reactions,
++                history_order: message.history_order,
++                edited: message.edited,
++                mentions,
++                forwarded: message.forwarded,
++                thumbnail: message.thumbnail,
++            };
++            let raw = ensure_message_secret(message.raw, None);
++            let existing = self.archive.message(&id, &row.id).ok().flatten();
++            let status_advanced = existing
++                .as_ref()
++                .is_some_and(|existing| existing.status < row.status);
++            let mut keep_raw = false;
++            if let Some(existing) = existing {
++                let mut row = row;
++                row.content.keep_local_paths(&existing.content);
++                if (existing.edited && !row.edited)
++                    || matches!(existing.content, crate::model::Content::Revoked)
++                {
++                    row.content = existing.content.clone();
++                    row.edited = existing.edited;
++                    row.quoted = existing.quoted;
++                    row.mentions = existing.mentions;
++                    row.thumbnail = existing.thumbnail.clone();
++                    keep_raw = true;
++                }
++                if self
++                    .archive
++                    .insert_message(&row, (!keep_raw).then_some(raw.as_slice()))
++                    .is_err()
++                {
++                    log::warn!("could not store a history message");
++                } else if status_advanced {
++                    self.emit_message(&id, &row.id);
++                }
++                continue;
++            }
++            if let Err(error) = self.archive.insert_message(&row, Some(raw.as_slice())) {
++                log::warn!("could not store a history message: {error}");
++            }
++        }
++        for revoked in chat.revoked.clone() {
++            let _ = self
++                .archive
++                .set_content(&id, &revoked, &crate::model::Content::Revoked, false);
++        }
++        if metadata_or_new && let Some(snapshot_unread) = chat.unread {
++            if snapshot_unread == 0 {
++                let _ = self
++                    .archive
++                    .mark_history_read_through(&id, chat.last_activity);
++            } else {
++                let unread = self
++                    .archive
++                    .history_unread(&id, snapshot_unread)
++                    .unwrap_or(0);
++                let unread = existing
++                    .as_ref()
++                    .map_or(unread, |existing| existing.unread.max(unread));
++                let _ = self.archive.set_unread(&id, unread);
++            }
++        }
++    }
++
++    /// Sends a text message: store Pending, send, settle on `Sent`.
++    fn send_text(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        text: String,
++    ) {
++        let Some(jid) = Self::jid_of(&chat) else {
++            self.emit(Event::Error("Not a WhatsApp address".to_owned()));
++            return;
++        };
++        let message = wa::Message::text(text.clone());
++        let id = client.generate_message_id().into_string();
++        let row = Message {
++            id: id.clone(),
++            chat: chat.clone(),
++            sender: self.me(),
++            sender_name: None,
++            from_me: true,
++            timestamp: crate::util::now(),
++            content: crate::model::Content::text(text),
++            status: Delivery::Pending,
++            delivered_at: None,
++            read_at: None,
++            quoted: None,
++            reactions: Vec::new(),
++            history_order: None,
++            edited: false,
++            mentions: Vec::new(),
++            forwarded: false,
++            thumbnail: None,
++        };
++        self.ensure_chat(&chat, None);
++        if let Err(error) = self
++            .archive
++            .insert_message(&row, Some(message.encode_to_vec().as_slice()))
++        {
++            log::warn!("could not store a message: {error}");
++            return;
++        }
++        let stored = row.clone();
++        self.emit(Event::Messages {
++            chat: chat.clone(),
++            messages: vec![stored],
++            older: false,
++            complete: false,
++        });
++        self.emit_chat(&chat);
++        let commands = self.commands.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let result = async {
++                let message_id =
++                    whatsapp_rust::MessageId::new(&id).map_err(|error| error.to_string())?;
++                let options = whatsapp_rust::SendOptions::default().with_message_id(message_id);
++                client
++                    .send(whatsapp_rust::SendRequest::new(&jid, message).with_options(options))
++                    .await
++                    .map_err(|error| error.to_string())?;
++                Ok::<(), String>(())
++            }
++            .await;
++            let _ = commands.send(Command::Sent {
++                chat,
++                id,
++                error: result.err(),
++            });
++        });
++    }
++
++    /// Marks a chat read: unread reset, receipts, read-state sync.
++    fn mark_read(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        receipts: bool,
++    ) {
++        let Ok(Some(row)) = self.archive.chat(&chat) else {
++            return;
++        };
++        let ids = if receipts {
++            self.archive
++                .unread_incoming(&chat, row.unread)
++                .unwrap_or_default()
++        } else {
++            Vec::new()
++        };
++        let _ = self.archive.mark_read(&chat);
++        self.emit_chat(&chat);
++        if row.unread == 0 && !row.marked_unread {
++            return;
++        }
++        let _ = self.archive.queue_read_sync(&chat);
++        self.pump_read_sync(std::sync::Arc::clone(&client));
++        self.send_read_receipts(client, &chat, ids);
++    }
++
++    fn pump_read_sync(&mut self, client: std::sync::Arc<whatsapp_rust::prelude::Client>) {
++        if !self.read_sync.ready(crate::time::Instant::now()) {
++            return;
++        }
++        for (chat, through) in self.archive.pending_reads().unwrap_or_default() {
++            let Some(jid) = Self::jid_of(&chat) else {
++                continue;
++            };
++            if !self
++                .read_sync
++                .start(&chat, through, crate::time::Instant::now())
++            {
++                break;
++            }
++            let commands = self.commands.clone();
++            let client = std::sync::Arc::clone(&client);
++            wasm_bindgen_futures::spawn_local(async move {
++                // This update is private to our devices, even with blue
++                // ticks disabled. Keep the original position when retrying
++                // offline reads, not the latest message received since.
++                let range = whatsapp_rust::message_range(through, None, Vec::new());
++                let result = client
++                    .chat_actions()
++                    .mark_chat_as_read(&jid, true, Some(range))
++                    .await;
++                if let Err(error) = &result {
++                    log::debug!("chat read state not synced: {error}");
++                }
++                let _ = commands.send(Command::ReadSyncFinished {
++                    chat,
++                    through,
++                    success: result.is_ok(),
++                });
++            });
++            return;
++        }
++    }
++
++    fn send_read_receipts(
++        &self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: &str,
++        ids: Vec<(String, String)>,
++    ) {
++        if ids.is_empty() {
++            return;
++        }
++        let Some(jid) = Self::jid_of(chat) else {
++            return;
++        };
++        let ids = ids
++            .into_iter()
++            .map(|(id, sender)| (id, sender, None))
++            .collect::<Vec<_>>();
++        let mut batches: std::collections::BTreeMap<(Option<String>, Option<String>), Vec<String>> =
++            std::collections::BTreeMap::new();
++        for (id, sender, list) in ids {
++            let sender = (jid.is_group() || list.is_some()).then_some(sender);
++            batches.entry((list, sender)).or_default().push(id);
++        }
++        wasm_bindgen_futures::spawn_local(async move {
++            for ((list, sender), ids) in batches {
++                let to = match list {
++                    Some(list) => match whatsapp_rust::prelude::Jid::from_str(&list) {
++                        Ok(list) => list,
++                        Err(_) => continue,
++                    },
++                    None => jid.clone(),
++                };
++                let sender =
++                    sender.and_then(|sender| whatsapp_rust::prelude::Jid::from_str(&sender).ok());
++                let ids = ids.iter().map(String::as_str).collect::<Vec<&str>>();
++                if let Err(error) = client.mark_as_read(&to, sender.as_ref(), &ids).await {
++                    log::debug!("read receipt not sent: {error}");
++                }
++            }
++        });
++    }
++
++    fn on_read_sync_finished(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        through: i64,
++        success: bool,
++    ) {
++        self.read_sync
++            .finish(&chat, through, success, crate::time::Instant::now());
++        if success {
++            let _ = self.archive.finish_read_sync(&chat, through);
++            self.pump_read_sync(client);
++        }
++    }
++
++    /// Settles a send: Sent or Failed, and the row the interface holds.
++    fn on_sent(&mut self, chat: String, id: String, error: Option<String>) {
++        if id.is_empty() {
++            if let Some(error) = error {
++                self.emit(Event::Error(error));
++            }
++            return;
++        }
++        let status = match &error {
++            Some(_) => Delivery::Failed,
++            None => Delivery::Sent,
++        };
++        let now = crate::util::now();
++        if let Ok(true) = self.archive.set_status(&chat, &id, status, now) {
++            self.emit_message(&chat, &id);
++        }
++        if let Some(error) = error {
++            self.emit(Event::Error(error));
++        }
++        self.emit_chat(&chat);
++    }
++
++    /// The page behind an open chat: `PAGE` messages, newest first.
++    fn send_page(&mut self, chat: &str, before: Option<(i64, String)>) {
++        const PAGE: usize = crate::app::PAGE;
++        match self.archive.messages(
++            chat,
++            before.as_ref().map(|(time, id)| (*time, id.as_str())),
++            PAGE + 1,
++        ) {
++            Ok(mut messages) => {
++                let complete = messages.len() <= PAGE;
++                if !complete {
++                    messages.remove(0);
++                }
++                for message in &mut messages {
++                    self.polish(message);
++                }
++                self.emit(Event::Messages {
++                    chat: chat.to_owned(),
++                    messages,
++                    older: before.is_some(),
++                    complete,
++                });
++            }
++            Err(error) => {
++                self.emit(Event::Error(format!("Could not read the chat: {error}")));
++            }
++        }
++    }
++}
++
+ async fn run(
+     dirs: crate::paths::AccountDirs,
+     events: std::sync::mpsc::Sender<Event>,
+-    commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
++    mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
+     waker: Waker,
+ ) {
+     let status = |status: LinkStatus, events: &std::sync::mpsc::Sender<Event>, waker: &Waker| {
+@@ -348,6 +1326,45 @@ async fn run(
+     let handle = bot.spawn();
+     status(LinkStatus::Connecting, &events, &waker);
+ 
++    // The message archive over the same sahpool the session store rides:
++    // a plain file name maps to the pool. A locked or unreadable archive
++    // stops the backend before it connects, as the desktop's does, because
++    // history sync replays once and a disposable archive would lose it.
++    let archive_db = dirs
++        .archive_db()
++        .file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_else(|| "archive.db".to_owned());
++    let archive = match crate::archive::Archive::open(std::path::Path::new(&archive_db)) {
++        Ok(archive) => archive,
++        Err(error) => {
++            status(
++                LinkStatus::Failed(format!("Could not open the message archive: {error}")),
++                &events,
++                &waker,
++            );
++            return;
++        }
++    };
++    // The loop's own command sender: spawned sends and read-sync results
++    // reply through it, while the outer channel stays the page's.
++    let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel();
++    let mut state = LoopState::new(archive, events.clone(), waker.clone(), loop_tx.clone());
++    if state.me_pn.is_some() || state.me_lid.is_some() {
++        let event = state.me_event();
++        state.emit(event);
++    }
++    state.emit_contacts();
++    state.emit_chats();
++    // Forward the outer commands into the loop channel so one select arm
++    // drains both.
++    let forward = async move {
++        while let Some(command) = commands.recv().await {
++            let _ = loop_tx.send(command);
++        }
++    };
++    wasm_bindgen_futures::spawn_local(forward);
++
+     loop {
+         tokio::select! {
+             event = wa_rx.recv() => {
+@@ -371,8 +1388,17 @@ async fn run(
+                             &waker,
+                         );
+                     }
++                    whatsapp_rust::types::events::Event::PairSuccess(pair) => {
++                        state.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
++                        status(LinkStatus::Connecting, &events, &waker);
++                    }
+                     whatsapp_rust::types::events::Event::Connected(_) => {
++                        let pn = handle.client().pn();
++                        let lid = handle.client().lid();
++                        state.remember_identity(pn, lid, Some(handle.client().push_name()));
+                         status(LinkStatus::Connected, &events, &waker);
++                        state.emit_chats();
++                        state.emit_contacts();
+                     }
+                     whatsapp_rust::types::events::Event::Disconnected(reason) => {
+                         status(
+@@ -381,10 +1407,21 @@ async fn run(
+                             &waker,
+                         );
+                     }
++                    whatsapp_rust::types::events::Event::Messages(batch) => {
++                        for inbound in batch.messages.iter() {
++                            state.ingest(&inbound.message, &inbound.info);
++                        }
++                    }
++                    whatsapp_rust::types::events::Event::Receipt(receipt) => {
++                        state.on_receipt(&receipt);
++                    }
++                    whatsapp_rust::types::events::Event::HistorySync(lazy) => {
++                        state.on_history_sync(&lazy);
++                    }
+                     _ => {}
+                 }
+             }
+-            command = commands.recv() => {
++            command = loop_rx.recv() => {
+                 match command {
+                     Some(Command::Shutdown) | None => {
+                         let _ = handle.shutdown().await;
+@@ -400,6 +1437,25 @@ async fn run(
+                         // list the device.
+                         let _ = handle.client().logout().await;
+                     }
++                    Some(Command::SendText { chat, text, .. }) => {
++                        state.send_text(handle.client(), chat, text);
++                    }
++                    Some(Command::MarkRead { chat, receipts }) => {
++                        state.mark_read(handle.client(), chat, receipts);
++                    }
++                    Some(Command::LoadChat { chat, before }) => {
++                        state.send_page(&chat, before);
++                    }
++                    Some(Command::Sent { chat, id, error }) => {
++                        state.on_sent(chat, id, error);
++                    }
++                    Some(Command::ReadSyncFinished {
++                        chat,
++                        through,
++                        success,
++                    }) => {
++                        state.on_read_sync_finished(handle.client(), chat, through, success);
++                    }
+                     _ => {}
+                 }
+             }
+@@ -439,11 +1495,115 @@ pub mod wire {
+     use serde::{Deserialize, Serialize};
+ 
+     use super::{Event, LinkStatus};
++    use crate::model::Chat;
+ 
+     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+     #[serde(tag = "type", rename_all = "snake_case")]
+     pub enum WireEvent {
+-        Link { state: WireLink },
++        Link {
++            state: WireLink,
++        },
++        Me {
++            id: String,
++            lid: Option<String>,
++            name: Option<String>,
++            about: Option<String>,
++        },
++        Chats {
++            chats: Vec<WireChat>,
++        },
++        ChatUpdated {
++            chat: Box<WireChat>,
++        },
++        Messages {
++            chat: String,
++            messages: Vec<crate::model::Message>,
++            older: bool,
++            complete: bool,
++        },
++        MessageUpdated {
++            message: Box<crate::model::Message>,
++        },
++        Incoming {
++            chat: String,
++            message: Box<crate::model::Message>,
++        },
++        Contacts {
++            contacts: Vec<WireContact>,
++        },
++        Drafts {
++            drafts: Vec<(String, String)>,
++        },
++        Syncing {
++            syncing: bool,
++        },
++        SyncProgress {
++            progress: u32,
++        },
++        Error {
++            error: String,
++        },
++    }
++
++    /// A contact as it crosses the wire: the model's own fields.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    pub struct WireContact {
++        pub id: String,
++        pub full_name: Option<String>,
++        pub first_name: Option<String>,
++        pub push_name: Option<String>,
++    }
++
++    /// A chat as it crosses the wire. `Chat` is not serializable, so the
++    /// loop maps it by hand, field for field.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    pub struct WireChat {
++        pub id: String,
++        pub name: String,
++        pub group_subject_known: bool,
++        pub kind: WireChatKind,
++        pub last_activity: i64,
++        pub unread: u32,
++        pub marked_unread: bool,
++        pub archived: bool,
++        pub pinned: bool,
++        pub pinned_at: i64,
++        pub muted_until: Option<i64>,
++        pub last: Option<WireLastMessage>,
++        pub favorite: bool,
++        pub favorite_position: u32,
++        pub participants: Vec<String>,
++        pub group_description: Option<String>,
++        pub read_only: bool,
++        pub left: bool,
++        pub info_locked: Option<bool>,
++        pub admin: bool,
++        pub group_settings: Option<crate::model::GroupSettings>,
++        pub locked: bool,
++        pub ephemeral_expiration: Option<u32>,
++        pub labels: Vec<String>,
++        pub notification_sound: Option<crate::settings::NotificationSound>,
++        pub unread_mention: Option<String>,
++        pub voice_speed: Option<f32>,
++    }
++
++    #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
++    #[serde(rename_all = "lowercase")]
++    pub enum WireChatKind {
++        Direct,
++        Group,
++        Broadcast,
++    }
++
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    pub struct WireLastMessage {
++        pub from_me: bool,
++        pub sender: String,
++        pub sender_name: Option<String>,
++        pub summary: String,
++        pub full: String,
++        pub labelled: bool,
++        pub status: crate::model::Delivery,
+     }
+ 
+     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+@@ -523,6 +1683,54 @@ pub mod wire {
+                 Event::Link(state) => Some(Self::Link {
+                     state: state.into(),
+                 }),
++                Event::Me {
++                    id,
++                    lid,
++                    name,
++                    about,
++                } => Some(Self::Me {
++                    id: id.clone(),
++                    lid: lid.clone(),
++                    name: name.clone(),
++                    about: about.clone(),
++                }),
++                Event::Chats(chats) => Some(Self::Chats {
++                    chats: chats.iter().map(WireChat::from).collect::<Vec<_>>(),
++                }),
++                Event::ChatUpdated(chat) => Some(Self::ChatUpdated {
++                    chat: Box::new(WireChat::from(chat.as_ref())),
++                }),
++                Event::Messages {
++                    chat,
++                    messages,
++                    older,
++                    complete,
++                } => Some(Self::Messages {
++                    chat: chat.clone(),
++                    messages: messages.clone(),
++                    older: *older,
++                    complete: *complete,
++                }),
++                Event::MessageUpdated(message) => Some(Self::MessageUpdated {
++                    message: message.clone(),
++                }),
++                Event::Incoming { chat, message } => Some(Self::Incoming {
++                    chat: chat.clone(),
++                    message: message.clone(),
++                }),
++                Event::Contacts(contacts) => Some(Self::Contacts {
++                    contacts: contacts.iter().map(WireContact::from).collect(),
++                }),
++                Event::Drafts(drafts) => Some(Self::Drafts {
++                    drafts: drafts.clone(),
++                }),
++                Event::Syncing(syncing) => Some(Self::Syncing { syncing: *syncing }),
++                Event::SyncProgress(progress) => Some(Self::SyncProgress {
++                    progress: *progress,
++                }),
++                Event::Error(error) => Some(Self::Error {
++                    error: error.clone(),
++                }),
+                 _ => None,
+             }
+         }
+@@ -530,6 +1738,42 @@ pub mod wire {
+         pub fn into_event(self) -> Event {
+             match self {
+                 Self::Link { state } => Event::Link(state.into()),
++                Self::Me {
++                    id,
++                    lid,
++                    name,
++                    about,
++                } => Event::Me {
++                    id,
++                    lid,
++                    name,
++                    about,
++                },
++                Self::Chats { chats } => Event::Chats(chats.into_iter().map(Chat::from).collect()),
++                Self::ChatUpdated { chat } => Event::ChatUpdated(Box::new(Chat::from(*chat))),
++                Self::Messages {
++                    chat,
++                    messages,
++                    older,
++                    complete,
++                } => Event::Messages {
++                    chat,
++                    messages,
++                    older,
++                    complete,
++                },
++                Self::MessageUpdated { message } => Event::MessageUpdated(message),
++                Self::Incoming { chat, message } => Event::Incoming { chat, message },
++                Self::Contacts { contacts } => Event::Contacts(
++                    contacts
++                        .into_iter()
++                        .map(crate::model::Contact::from)
++                        .collect(),
++                ),
++                Self::Drafts { drafts } => Event::Drafts(drafts),
++                Self::Syncing { syncing } => Event::Syncing(syncing),
++                Self::SyncProgress { progress } => Event::SyncProgress(progress),
++                Self::Error { error } => Event::Error(error),
+             }
+         }
+     }
+@@ -540,5 +1784,164 @@ pub mod wire {
+         Reconnect,
+         Unlink,
+         Shutdown,
++        SendText {
++            chat: String,
++            text: String,
++        },
++        MarkRead {
++            chat: String,
++            receipts: bool,
++        },
++        LoadChat {
++            chat: String,
++            before: Option<(i64, String)>,
++        },
++    }
++
++    impl From<&crate::model::Contact> for WireContact {
++        fn from(contact: &crate::model::Contact) -> Self {
++            Self {
++                id: contact.id.clone(),
++                full_name: contact.full_name.clone(),
++                first_name: contact.first_name.clone(),
++                push_name: contact.push_name.clone(),
++            }
++        }
++    }
++
++    impl From<crate::model::Contact> for WireContact {
++        fn from(contact: crate::model::Contact) -> Self {
++            Self {
++                id: contact.id,
++                full_name: contact.full_name,
++                first_name: contact.first_name,
++                push_name: contact.push_name,
++            }
++        }
++    }
++
++    impl From<WireContact> for crate::model::Contact {
++        fn from(wire: WireContact) -> Self {
++            Self {
++                id: wire.id,
++                full_name: wire.full_name,
++                first_name: wire.first_name,
++                push_name: wire.push_name,
++            }
++        }
++    }
++
++    impl From<&Chat> for WireChat {
++        fn from(chat: &Chat) -> Self {
++            Self {
++                id: chat.id.clone(),
++                name: chat.name.clone(),
++                group_subject_known: chat.group_subject_known,
++                kind: chat.kind.into(),
++                last_activity: chat.last_activity,
++                unread: chat.unread,
++                marked_unread: chat.marked_unread,
++                archived: chat.archived,
++                pinned: chat.pinned,
++                pinned_at: chat.pinned_at,
++                muted_until: chat.muted_until,
++                last: chat.last.as_ref().map(WireLastMessage::from),
++                favorite: chat.favorite,
++                favorite_position: chat.favorite_position,
++                participants: chat.participants.clone(),
++                group_description: chat.group_description.clone(),
++                read_only: chat.read_only,
++                left: chat.left,
++                info_locked: chat.info_locked,
++                admin: chat.admin,
++                group_settings: chat.group_settings.clone(),
++                locked: chat.locked,
++                ephemeral_expiration: chat.ephemeral_expiration,
++                labels: chat.labels.clone(),
++                notification_sound: chat.notification_sound.clone(),
++                unread_mention: chat.unread_mention.clone(),
++                voice_speed: chat.voice_speed,
++            }
++        }
++    }
++
++    impl From<WireChat> for Chat {
++        fn from(wire: WireChat) -> Self {
++            let mut chat = Chat::new(wire.id, wire.name);
++            chat.group_subject_known = wire.group_subject_known;
++            chat.kind = wire.kind.into();
++            chat.last_activity = wire.last_activity;
++            chat.unread = wire.unread;
++            chat.marked_unread = wire.marked_unread;
++            chat.archived = wire.archived;
++            chat.pinned = wire.pinned;
++            chat.pinned_at = wire.pinned_at;
++            chat.muted_until = wire.muted_until;
++            chat.last = wire.last.map(crate::model::LastMessage::from);
++            chat.favorite = wire.favorite;
++            chat.favorite_position = wire.favorite_position;
++            chat.participants = wire.participants;
++            chat.group_description = wire.group_description;
++            chat.read_only = wire.read_only;
++            chat.left = wire.left;
++            chat.info_locked = wire.info_locked;
++            chat.admin = wire.admin;
++            chat.group_settings = wire.group_settings;
++            chat.locked = wire.locked;
++            chat.ephemeral_expiration = wire.ephemeral_expiration;
++            chat.labels = wire.labels;
++            chat.notification_sound = wire.notification_sound;
++            chat.unread_mention = wire.unread_mention;
++            chat.voice_speed = wire.voice_speed;
++            chat
++        }
++    }
++
++    impl From<crate::model::ChatKind> for WireChatKind {
++        fn from(kind: crate::model::ChatKind) -> Self {
++            match kind {
++                crate::model::ChatKind::Direct => Self::Direct,
++                crate::model::ChatKind::Group => Self::Group,
++                crate::model::ChatKind::Broadcast => Self::Broadcast,
++            }
++        }
++    }
++
++    impl From<WireChatKind> for crate::model::ChatKind {
++        fn from(kind: WireChatKind) -> Self {
++            match kind {
++                WireChatKind::Direct => Self::Direct,
++                WireChatKind::Group => Self::Group,
++                WireChatKind::Broadcast => Self::Broadcast,
++            }
++        }
++    }
++
++    impl From<&crate::model::LastMessage> for WireLastMessage {
++        fn from(last: &crate::model::LastMessage) -> Self {
++            Self {
++                from_me: last.from_me,
++                sender: last.sender.clone(),
++                sender_name: last.sender_name.clone(),
++                summary: last.summary.clone(),
++                full: last.full.clone(),
++                labelled: last.labelled,
++                status: last.status,
++            }
++        }
++    }
++
++    impl From<WireLastMessage> for crate::model::LastMessage {
++        fn from(last: WireLastMessage) -> Self {
++            Self {
++                from_me: last.from_me,
++                sender: last.sender,
++                sender_name: last.sender_name,
++                summary: last.summary,
++                full: last.full,
++                labelled: last.labelled,
++                status: last.status,
++            }
++        }
+     }
+ }
+-- 
+2.47.3
+
