@@ -36,6 +36,15 @@ pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
                 WireCommand::Reconnect => Command::Reconnect,
                 WireCommand::Unlink => Command::Unlink,
                 WireCommand::Shutdown => Command::Shutdown,
+                WireCommand::SendText { chat, text } => Command::SendText {
+                    chat,
+                    text,
+                    quoting: None,
+                    mentions: Vec::new(),
+                    preview: None,
+                },
+                WireCommand::MarkRead { chat, receipts } => Command::MarkRead { chat, receipts },
+                WireCommand::LoadChat { chat, before } => Command::LoadChat { chat, before },
             });
         },
     );
