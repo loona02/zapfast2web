@@ -13,10 +13,16 @@ itself, pairing shows a QR, and text messages, receipts, and history sync
 run in the browser over an encrypted archive. Voice messages and calls stay
 desktop-only for now.
 
+The repository ships source only; no build output is tracked. The browser
+wasm is built by CI and by the workflows, and a local build needs the steps
+below. Prebuilt binaries live exclusively in the GitHub mirror, which exists
+to feed the deploy button.
+
 ## Development setup
 
 Requirements: git, Rust 1.91 or newer (`rustup` installs it), the
-`wasm32-unknown-unknown` target, and Node.js 20 or newer.
+`wasm32-unknown-unknown` target, `wasm-bindgen-cli` matching the version
+pinned in `web/Cargo.lock`, and Node.js 20 or newer.
 
     git clone --recurse-submodules https://codefloe.com/Loona/zapfast2web.git
     cd zapfast2web
@@ -25,6 +31,12 @@ Requirements: git, Rust 1.91 or newer (`rustup` installs it), the
 Clone the repo, then apply the patch series on top of the vendored zapfast
 submodule. The script prints `patch series applied` on success, or stops with
 a conflict message if the series needs a rebase.
+
+Build the browser wasm before running or deploying anything; the worker
+serves `web/` as static assets and the app entry imports `./pkg/zapfast.js`
+from it:
+
+    ./scripts/build-wasm.sh
 
 ## Building and running the worker
 
