@@ -42,6 +42,31 @@ jobs:
           git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
           git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
 
+      - name: Checkout vendored zapfast
+        run: |
+          set -euo pipefail
+          cd source
+          git clone --progress https://github.com/crmne/zapfast.git vendor/zapfast 2>&1
+          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
+          git -C vendor/zapfast checkout --quiet "$pin"
+
+      - name: Install wasm-bindgen-cli
+        run: |
+          set -euo pipefail
+          pin=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[^0-9.]/, ""); print; exit}' source/web/Cargo.lock)
+          curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/wasm-bindgen.tar.gz \
+            "https://github.com/rustwasm/wasm-bindgen/releases/download/${pin}/wasm-bindgen-${pin}-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf /tmp/wasm-bindgen.tar.gz -C /tmp
+          install -m 0755 "/tmp/wasm-bindgen-${pin}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+
+      - name: Build the browser wasm
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source
+          ./scripts/build-wasm.sh
+
       - name: Build the worker wasm
         run: |
           set -euo pipefail
@@ -66,6 +91,7 @@ jobs:
           rsync -a --delete \
             --exclude .git \
             --exclude .gitmodules \
+            --exclude .forgejo/ \
             --exclude vendor/ \
             --exclude target/ \
             --exclude node_modules/ \
@@ -73,6 +99,23 @@ jobs:
             --exclude build/ \
             ./source/ "$RUNNER_TEMP/mirror/"
           rsync -a ./source/worker/build/ "$RUNNER_TEMP/mirror/worker/build/"
+          rm -f "$RUNNER_TEMP/mirror/.gitignore"
+          sed -e 's|"main": "build/index.js"|"main": "worker/build/index.js"|' \
+              -e 's|"directory": "../web"|"directory": "web"|' \
+              ./source/worker/wrangler.jsonc > "$RUNNER_TEMP/mirror/wrangler.jsonc"
+          cat > "$RUNNER_TEMP/mirror/package.json" <<'PKGJSON'
+          {
+            "name": "zapfast-web-mirror",
+            "private": true,
+            "type": "module",
+            "scripts": {
+              "deploy": "wrangler deploy"
+            },
+            "devDependencies": {
+              "wrangler": "^4.164.0"
+            }
+          }
+          PKGJSON
           git -C "$RUNNER_TEMP/mirror" add -A
           if git -C "$RUNNER_TEMP/mirror" diff --cached --quiet && git -C "$RUNNER_TEMP/mirror" rev-parse -q --verify HEAD >/dev/null; then
             echo "mirror content unchanged"
