@@ -48,6 +48,8 @@ jobs:
           git clone --progress https://github.com/crmne/zapfast.git vendor/zapfast 2>&1
           pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
           git -C vendor/zapfast checkout --quiet "$pin"
+          git -C vendor/zapfast -c user.name='zapfast-web CI' -c user.email='ci@localhost' \
+            am /"$(pwd)"/patches/*.patch
 
       - name: Install wasm-bindgen-cli
         run: |
