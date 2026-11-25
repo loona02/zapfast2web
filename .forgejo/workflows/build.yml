@@ -41,7 +41,6 @@ jobs:
         run: |
           set -euo pipefail
           cd source
-          # The container's git (2.39) cannot check out the zero-padded submodule pin, and a shallow clone would not carry an old pin
           git clone --progress https://github.com/crmne/zapfast.git vendor/zapfast 2>&1
           pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
           git -C vendor/zapfast checkout --quiet "$pin"
@@ -120,6 +119,32 @@ jobs:
           FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
           git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
           git clone --depth=1 --branch "$FORGEJO_REF_NAME" "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
+
+      - name: Checkout vendored zapfast
+        run: |
+          set -euo pipefail
+          cd source
+          # The container's git (2.39) cannot check out the zero-padded submodule pin, and a shallow clone would not carry an old pin
+          git clone --progress https://github.com/crmne/zapfast.git vendor/zapfast 2>&1
+          pin=$(git ls-tree HEAD vendor/zapfast | awk '{print $3}' | cut -c1-40)
+          git -C vendor/zapfast checkout --quiet "$pin"
+
+      - name: Install wasm-bindgen-cli
+        run: |
+          set -euo pipefail
+          pin=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[^0-9.]/, ""); print; exit}' source/web/Cargo.lock)
+          curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/wasm-bindgen.tar.gz \
+            "https://github.com/rustwasm/wasm-bindgen/releases/download/${pin}/wasm-bindgen-${pin}-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf /tmp/wasm-bindgen.tar.gz -C /tmp
+          install -m 0755 "/tmp/wasm-bindgen-${pin}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+
+      - name: Build the browser wasm
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source
+          ./scripts/build-wasm.sh
 
       - name: Format check
         run: |
