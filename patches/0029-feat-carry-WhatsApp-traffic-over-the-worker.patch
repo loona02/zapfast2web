@@ -1,0 +1,303 @@
+From 6709a7abfced51926b865d7e2e8f304ac166f9c7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Thu, 26 Nov 2026 16:01:58 +0000
+Subject: [PATCH] feat: carry WhatsApp traffic over the worker
+
+The browser never contacts WhatsApp itself: the chat socket dials the
+same-origin relay, and every HTTP request goes to the same-origin
+proxy. The client's address stays behind the worker's egress, which a
+VPN or a filtered network otherwise exposes or blocks, and WhatsApp's
+media hosts answer no CORS headers to a browser origin at all, so
+direct fetches cannot work regardless. Both endpoints carry only the
+bytes and metadata the worker cannot help seeing; the keys stay in
+the browser.
+---
+ Cargo.toml           |   5 ++
+ src/transport/web.rs |  34 +++++++--
+ src/wasm_support.rs  | 162 +++++++++++++++++++++++++++++++++----------
+ 3 files changed, 160 insertions(+), 41 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index d36f557..a2634e9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -280,6 +280,11 @@ web-sys = { version = "0.3", features = [
+     "WorkerOptions",
+     "WorkerType",
+     "DedicatedWorkerGlobalScope",
++    # The parent interface owns the members a worker scope answers with
++    # (location, fetch); the child only reaches them through it, and the
++    # worker location type comes with it.
++    "WorkerGlobalScope",
++    "WorkerLocation",
+     "Notification",
+     "NotificationOptions",
+     "NotificationPermission",
+diff --git a/src/transport/web.rs b/src/transport/web.rs
+index f239ccb..3046278 100644
+--- a/src/transport/web.rs
++++ b/src/transport/web.rs
+@@ -1,7 +1,9 @@
+ //! The WebSocket transport the browser backend dials WhatsApp through.
+ //!
+-//! The desktop's transport factory owns TCP sockets and TLS; the browser
+-//! owns both for wss://, so the web twin hands the dialing to the page's
++//! The browser never speaks to WhatsApp itself: the worker's relay owns the
++//! upstream socket, so WhatsApp sees the worker's egress address rather than
++//! the client's, and the browser's own socket is same-origin, the one origin
++//! the page already trusts. The web twin hands the dialing to the page's
+ //! own WebSocket and only translates between its callbacks and the
+ //! `(Arc<dyn Transport>, Receiver<TransportEvent>)` pair the protocol
+ //! library expects. A connection is announced first, then whatever the
+@@ -17,7 +19,8 @@ use whatsapp_rust::transport::{Transport, TransportEvent, TransportFactory};
+ use whatsapp_rust::wacore::net::DisconnectReason;
+ use whatsapp_rust::wacore::net::WHATSAPP_WEB_WS_URLS;
+ 
+-/// Dials the WhatsApp WebSocket hosts, first answer wins.
++/// Dials the worker's relay for each of the WhatsApp WebSocket hosts,
++/// first answer wins.
+ pub struct WebTransportFactory;
+ 
+ impl WebTransportFactory {
+@@ -41,7 +44,8 @@ impl TransportFactory for WebTransportFactory {
+         let (sink, events) = async_channel::unbounded();
+         let mut last = String::new();
+         for url in WHATSAPP_WEB_WS_URLS {
+-            let url = format!("{url}?ed=25519");
++            let target = format!("{url}?ed=25519");
++            let url = relay_url(&target)?;
+             match WebTransport::dial(&url, sink.clone()) {
+                 Ok(transport) => {
+                     let _ = sink.try_send(TransportEvent::Connected);
+@@ -53,11 +57,31 @@ impl TransportFactory for WebTransportFactory {
+             }
+         }
+         Err(anyhow::anyhow!(
+-            "no WhatsApp WebSocket host answered: {last}"
++            "no relay endpoint answered for WhatsApp: {last}"
+         ))
+     }
+ }
+ 
++/// The relay endpoint this page's own origin serves for `target`. The
++/// origin's WebSocket scheme carries the same origin, http or https, the
++/// page itself loaded with.
++fn relay_url(target: &str) -> Result<String, anyhow::Error> {
++    let origin = crate::wasm_support::scope_origin()?;
++    let ws_origin = match origin.strip_prefix("https://") {
++        Some(host) => format!("wss://{host}"),
++        None => {
++            let host = origin.strip_prefix("http://").ok_or_else(|| {
++                anyhow::anyhow!("the page's origin has no WebSocket scheme: {origin}")
++            })?;
++            format!("ws://{host}")
++        }
++    };
++    let query = url::form_urlencoded::Serializer::new(String::new())
++        .append_pair("url", target)
++        .finish();
++    Ok(format!("{ws_origin}/ws/relay?{query}"))
++}
++
+ pub struct WebTransport {
+     socket: WebSocket,
+     sink: async_channel::Sender<TransportEvent>,
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+index 8f09bf6..e27611d 100644
+--- a/src/wasm_support.rs
++++ b/src/wasm_support.rs
+@@ -1,12 +1,14 @@
+ //! The wasm host pieces the protocol library needs: a `Runtime` that
+ //! spawns on the page's own event loop, and an `HttpClient` that fetches
+-//! through the page's own network stack.
++//! through the page's own worker.
+ //!
+ //! The desktop host gives the library a multi-thread tokio runtime and
+-//! ureq; the browser gives `spawn_local` and `fetch`, and CORS: WhatsApp's
+-//! media hosts answer the web origin, which is what a browser client runs
+-//! on. Redirects are answered, not followed, exactly as the trait asks,
+-//! which the browser does with `redirect: "manual"`.
++//! ureq; the browser gives `spawn_local` and `fetch`. WhatsApp's media
++//! hosts answer no CORS headers to this origin and the client's address
++//! stays behind the worker's egress, so every HTTP request goes to the
++//! same-origin proxy, which opens the WhatsApp endpoint on the client's
++//! behalf and answers redirects rather than following them, exactly as
++//! the trait asks.
+ //!
+ //! A spawned future cannot be cancelled once the page has taken it, so
+ //! the abort handle is a flag the wrapper checks on every poll; a payload
+@@ -22,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::task::{Context, Poll};
+ 
+ use async_trait::async_trait;
++use base64::Engine as _;
+ use wasm_bindgen::JsCast as _;
+ use whatsapp_rust::wacore::net::{HttpClient, HttpRequest, HttpResponse};
+ use whatsapp_rust::wacore::runtime::{AbortHandle, Runtime};
+@@ -179,45 +182,132 @@ impl Future for Abortable {
+     }
+ }
+ 
+-/// Fetches through the page: WhatsApp's CDN and media hosts answer the
+-/// browser origin directly, and redirects come back as the 3xx the core
+-/// wants to see instead of being followed.
++/// Fetches through the page's own worker: every request goes to the
++/// same-origin proxy, which opens the WhatsApp endpoint on the client's
++/// behalf. WhatsApp's media hosts answer no CORS headers to this origin,
++/// and the client's address stays behind the worker's egress, exactly as
++/// the chat socket's relay keeps it. Redirects are answered, not
++/// followed, which the proxy keeps so the core can validate a redirect's
++/// target itself.
+ pub struct FetchHttpClient;
+ 
++/// One request as the proxy carries it: the target URL, the method, the
++/// headers, and the body in base64.
++#[derive(serde::Serialize)]
++struct ProxiedRequest<'a> {
++    url: &'a str,
++    method: &'a str,
++    headers: Vec<(&'a str, &'a str)>,
++    body: Option<&'a str>,
++}
++
++/// One answer as the proxy carries it: the upstream status and the
++/// upstream body in base64. The proxy also reports the upstream headers;
++/// this client has no use for them today, so they stay an envelope field
++/// serde passes by.
++#[derive(serde::Deserialize)]
++struct ProxiedResponse {
++    status: u16,
++    body: Option<String>,
++}
++
+ #[async_trait(?Send)]
+ impl HttpClient for FetchHttpClient {
+     async fn execute(&self, request: HttpRequest) -> anyhow::Result<HttpResponse> {
++        let encoded = request
++            .body
++            .as_ref()
++            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()));
++        let envelope = ProxiedRequest {
++            url: &request.url,
++            method: &request.method,
++            headers: request
++                .headers
++                .iter()
++                .map(|(name, value)| (name.as_str(), value.as_str()))
++                .collect(),
++            body: encoded.as_deref(),
++        };
++        let payload = serde_json::to_vec(&envelope)
++            .map_err(|error| anyhow::anyhow!("could not encode the proxied request: {error}"))?;
+         let init = web_sys::RequestInit::new();
+-        init.set_method(&request.method);
+-        if let Some(body) = &request.body {
+-            init.set_body(&js_sys::Uint8Array::from(body.as_ref()));
+-        }
+-        // The core validates media origins itself; a followed redirect
+-        // would hide one it has not validated.
+-        init.set_redirect(web_sys::RequestRedirect::Manual);
+-        let fetch_request = web_sys::Request::new_with_str_and_init(&request.url, &init)
++        init.set_method("POST");
++        init.set_body(&js_sys::Uint8Array::from(payload.as_slice()));
++        let url = format!("{}/api/proxy", scope_origin()?);
++        let fetch_request = web_sys::Request::new_with_str_and_init(&url, &init)
+             .map_err(|error| anyhow::anyhow!("could not build the request: {error:?}"))?;
+-        let headers = fetch_request.headers();
+-        for (name, value) in &request.headers {
+-            let _ = headers.set(name, value);
++        let _ = fetch_request.headers().set("content-type", "application/json");
++        let answer = fetch_through_scope(&fetch_request).await?;
++        if answer.status() != 200 {
++            return Err(anyhow::anyhow!(
++                "the proxy refused {} with {}: {}",
++                request.url,
++                answer.status(),
++                String::from_utf8_lossy(&read_body(&answer).await),
++            ));
+         }
+-        let window =
+-            web_sys::window().ok_or_else(|| anyhow::anyhow!("no window to fetch through"))?;
+-        let promise = window.fetch_with_request(&fetch_request);
+-        let answer = wasm_bindgen_futures::JsFuture::from(promise)
+-            .await
+-            .map_err(|error| anyhow::anyhow!("the fetch failed: {error:?}"))?;
+-        let response: web_sys::Response = answer
+-            .dyn_into()
+-            .map_err(|_| anyhow::anyhow!("the fetch answered something else"))?;
+-        let status = response.status();
+-        let body = match response.array_buffer() {
+-            Ok(buffer) => match wasm_bindgen_futures::JsFuture::from(buffer).await {
+-                Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
+-                Err(_) => Vec::new(),
+-            },
++        let decoded: ProxiedResponse = serde_json::from_slice(&read_body(&answer).await)
++            .map_err(|error| anyhow::anyhow!("the proxy answered what it should not: {error}"))?;
++        let body = decoded
++            .body
++            .map(|body| base64::engine::general_purpose::STANDARD.decode(body))
++            .transpose()
++            .map_err(|error| anyhow::anyhow!("the proxy's body was not base64: {error}"))?
++            .unwrap_or_default();
++        Ok(HttpResponse::new(decoded.status, body))
++    }
++}
++
++/// The origin this backend runs on: the page's own, or the worker's when
++/// the backend runs in one.
++pub fn scope_origin() -> Result<String, anyhow::Error> {
++    if let Some(window) = web_sys::window() {
++        return window
++            .location()
++            .origin()
++            .map(String::from)
++            .map_err(|error| anyhow::anyhow!("no origin to proxy through: {error:?}"));
++    }
++    // WorkerLocation answers its origin as the string itself, unlike
++    // Location's promise of one.
++    Ok(worker_scope()?.location().origin())
++}
++
++/// Fetches through the page: the window's or the worker's own fetch.
++async fn fetch_through_scope(request: &web_sys::Request) -> anyhow::Result<web_sys::Response> {
++    let promise = if let Some(window) = web_sys::window() {
++        window.fetch_with_request(request)
++    } else {
++        worker_scope()?.fetch_with_request(request)
++    };
++    let answer = wasm_bindgen_futures::JsFuture::from(promise)
++        .await
++        .map_err(|error| anyhow::anyhow!("the fetch failed: {error:?}"))?;
++    answer
++        .dyn_into()
++        .map_err(|_| anyhow::anyhow!("the fetch answered something else"))
++}
++
++/// The worker scope this backend runs in, when it runs in one. web-sys
++/// keeps inherited members on the parent interface, so `location` and
++/// `fetch` answer through `WorkerGlobalScope` either way.
++fn worker_scope() -> Result<web_sys::WorkerGlobalScope, anyhow::Error> {
++    let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global()
++        .dyn_into()
++        .map_err(|_| anyhow::anyhow!("the backend runs in neither a window nor a worker"))?;
++    // The scope answers to several inherited interfaces; the worker's own
++    // members live on this one.
++    let worker: &web_sys::WorkerGlobalScope = scope.as_ref();
++    Ok(worker.clone())
++}
++
++/// Reads a response's body as bytes.
++async fn read_body(response: &web_sys::Response) -> Vec<u8> {
++    match response.array_buffer() {
++        Ok(buffer) => match wasm_bindgen_futures::JsFuture::from(buffer).await {
++            Ok(buffer) => js_sys::Uint8Array::new(&buffer).to_vec(),
+             Err(_) => Vec::new(),
+-        };
+-        Ok(HttpResponse::new(status, body))
++        },
++        Err(_) => Vec::new(),
+     }
+ }
+-- 
+2.47.3
+

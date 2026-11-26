@@ -4,7 +4,10 @@
 
 use worker::{event, Context, Env, Request, Response, Result};
 
+mod allowlist;
+mod proxy;
 mod push_companion;
+mod relay;
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -17,7 +20,8 @@ async fn router(req: Request, env: Env) -> Result<Response> {
             Response::from_json(&serde_json::json!({ "error": "not implemented" }))
                 .map(|r| r.with_status(501))
         }
-        "/ws/presence" => {
+        "/api/proxy" => proxy::forward(req).await,
+        "/ws/relay" | "/ws/presence" => {
             let namespace = env.durable_object("PUSH_COMPANION")?;
             let stub = namespace.id_from_name("single")?.get_stub()?;
             stub.fetch_with_request(req).await
