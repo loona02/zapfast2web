@@ -12,6 +12,7 @@ use worker::{Fetch, Method, Request, RequestInit, Result, Url, WebSocket, Websoc
 
 const WHATSAPP_WEB_ORIGIN: &str = "https://web.whatsapp.com";
 
+// Bounds what a public worker URL can be made to hold open.
 const MAX_SESSIONS: usize = 4;
 
 pub struct SessionSlot {

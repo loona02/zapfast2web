@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use worker::js_sys::Uint8Array;
 use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response, Result};
 
+// Bounds what a public URL can be made to move through this worker.
 const BODY_CAP: usize = 25 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -27,11 +28,11 @@ struct ProxyResponse {
     body: Option<String>,
 }
 
-/// Forwards one client HTTP request through the worker's own egress.
+/// Forwards one HTTP request through the worker's egress.
 ///
 /// # Errors
 ///
-/// A destination the allowlist refuses, a method the proxy doesn't talk, or an over-cap body answers with a 4xx response, and an upstream exchange that fails answers with 502
+/// 4xx on a refused destination, method, or cap; 502 when the upstream exchange fails.
 pub async fn forward(mut request: Request) -> Result<Response> {
     let envelope = request.bytes().await?;
     let decoded: ProxyRequest = match serde_json::from_slice(&envelope) {
