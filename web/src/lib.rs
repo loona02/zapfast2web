@@ -15,6 +15,7 @@ mod worker_host;
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub async fn start() -> Result<(), wasm_bindgen::JsValue> {
     zapfast::wasm_support::install_logger();
+    zapfast::wasm_support::install_time_providers();
     // Debug aid: surface panics with their message on the console.
     std::panic::set_hook(Box::new(|info| {
         let location = info

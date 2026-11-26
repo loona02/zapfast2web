@@ -1,0 +1,157 @@
+From 9ed1e0457d7a07f163c465d93066f6eb15b19da9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Thu, 26 Nov 2026 15:33:09 +0000
+Subject: [PATCH] fix: run the spawned tasks and real clocks on wasm
+
+The spawn gate polled its own flag in a loop and only ran the payload
+once aborted, so every task the protocol library spawned, the client
+run loop above all, never started while the microtask queue spun at
+full speed. The payload now runs directly; the abort flag is checked
+on each poll, at the payload's next wakeup.
+
+The wasm clocks were never installed either: every timestamp read the
+epoch and every elapsed-time check read zero. The host now installs
+Date.now() and performance.now() providers before the backend starts.
+---
+ src/wasm_support.rs | 90 +++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 71 insertions(+), 19 deletions(-)
+
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+index 22e46cb..8f09bf6 100644
+--- a/src/wasm_support.rs
++++ b/src/wasm_support.rs
+@@ -9,8 +9,9 @@
+ //! which the browser does with `redirect: "manual"`.
+ //!
+ //! A spawned future cannot be cancelled once the page has taken it, so
+-//! the abort handle is a flag the future cooperates with where it checks;
+-//! everything else (sleep, yields) is a promise the microtask queue runs.
++//! the abort handle is a flag the wrapper checks on every poll; a payload
++//! that never wakes again is not cancellable. Everything else (sleep,
++//! yields) is a promise the microtask queue runs.
+ 
+ use std::future::Future;
+ use std::pin::Pin;
+@@ -18,11 +19,13 @@ use std::sync::Arc;
+ use std::sync::Mutex;
+ use std::sync::MutexGuard;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::task::{Context, Poll};
+ 
+ use async_trait::async_trait;
+ use wasm_bindgen::JsCast as _;
+ use whatsapp_rust::wacore::net::{HttpClient, HttpRequest, HttpResponse};
+ use whatsapp_rust::wacore::runtime::{AbortHandle, Runtime};
++use whatsapp_rust::wacore::time::{MonotonicProvider, TimeProvider};
+ 
+ /// Locks a mutex the wasm twins share with tasks the page runs. A
+ /// poisoned lock means a task panicked while holding it, so the state
+@@ -70,6 +73,44 @@ pub fn install_logger() {
+     log::set_max_level(log::LevelFilter::Info);
+ }
+ 
++/// The page's wall clock: `Date.now()`, milliseconds since the epoch, on
++/// every scope the backend runs in (window and worker alike).
++struct JsWallClock;
++
++impl TimeProvider for JsWallClock {
++    fn now_millis(&self) -> i64 {
++        js_sys::Date::now() as i64
++    }
++}
++
++/// The page's monotonic clock: `performance.now()`, which never moves
++/// backwards, read through web-time so both scopes carry it.
++struct JsMonotonicClock {
++    epoch: web_time::Instant,
++}
++
++impl MonotonicProvider for JsMonotonicClock {
++    fn now_nanos(&self) -> u64 {
++        self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
++    }
++}
++
++/// Installs the page's clocks. Without them wacore's wasm defaults answer
++/// a frozen epoch: every timestamp stamps 1970 and every elapsed-time
++/// check reads zero, so the library's watchdogs and backoffs never fire.
++/// The first install wins, so a second call changes nothing; call this
++/// before the first timestamp, which the entry point does.
++pub fn install_time_providers() {
++    if let Err(error) = whatsapp_rust::wacore::time::set_time_provider(JsWallClock) {
++        log::warn!("could not install the wall clock: {error}");
++    }
++    if let Err(error) = whatsapp_rust::wacore::time::set_monotonic_provider(JsMonotonicClock {
++        epoch: web_time::Instant::now(),
++    }) {
++        log::warn!("could not install the monotonic clock: {error}");
++    }
++}
++
+ /// The host of a browser backend: everything runs on the page's event
+ /// loop, one task at a time, so the tight-loop yields ask for a step every
+ /// item.
+@@ -79,25 +120,16 @@ pub struct WebRuntime;
+ impl Runtime for WebRuntime {
+     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> AbortHandle {
+         // The page cannot cancel a future it has taken; the handle flags
+-        // the request, and a future that cooperates stops at its next
+-        // check. Everything the library spawns on wasm is built to.
+-        let aborted = Arc::new(AtomicBool::new(false));
+-        let stop = aborted.clone();
+-        let task = async move {
+-            futures_util::future::poll_fn(|cx| {
+-                if stop.load(Ordering::Relaxed) {
+-                    return std::task::Poll::Ready(());
+-                }
+-                // Every poll offers the queue a step, so one long task
+-                // does not hold the page hostage between its awaits.
+-                cx.waker().wake_by_ref();
+-                std::task::Poll::Pending
+-            })
+-            .await;
+-            future.await;
++        // the request, and the wrapper stops polling the payload at its
++        // next wakeup. A payload that never wakes again is not
++        // cancellable, which is the wasm contract the module doc states.
++        let stop = Arc::new(AtomicBool::new(false));
++        let task = Abortable {
++            future,
++            stop: Arc::clone(&stop),
+         };
+         wasm_bindgen_futures::spawn_local(task);
+-        AbortHandle::new(move || aborted.store(true, Ordering::Relaxed))
++        AbortHandle::new(move || stop.store(true, Ordering::Relaxed))
+     }
+ 
+     fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+@@ -127,6 +159,26 @@ impl Runtime for WebRuntime {
+     }
+ }
+ 
++/// A spawned payload plus the flag its abort handle raises: the payload's
++/// own waker drives every poll, so an idle payload costs nothing while a
++/// cancelled one finishes on its next wakeup instead of running on.
++struct Abortable {
++    future: Pin<Box<dyn Future<Output = ()> + 'static>>,
++    stop: Arc<AtomicBool>,
++}
++
++impl Future for Abortable {
++    type Output = ();
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
++        let this = self.get_mut();
++        if this.stop.load(Ordering::Relaxed) {
++            return Poll::Ready(());
++        }
++        Pin::new(&mut this.future).poll(cx)
++    }
++}
++
+ /// Fetches through the page: WhatsApp's CDN and media hosts answer the
+ /// browser origin directly, and redirects come back as the 3xx the core
+ /// wants to see instead of being followed.
+-- 
+2.47.3
+
