@@ -24,7 +24,6 @@ struct ProxyRequest {
 #[derive(Serialize)]
 struct ProxyResponse {
     status: u16,
-    headers: Vec<(String, String)>,
     body: Option<String>,
 }
 
@@ -84,22 +83,12 @@ pub async fn forward(mut request: Request) -> Result<Response> {
         }
     };
 
-    let mut headers = Vec::new();
-    for name in response.headers().keys() {
-        let joined = response
-            .headers()
-            .get_all(&name)
-            .unwrap_or_default()
-            .join(", ");
-        headers.push((name, joined));
-    }
     let bytes = response.bytes().await?;
     if bytes.len() > BODY_CAP {
         return error_json(502, "the response body is over the proxy's cap");
     }
     let answer = ProxyResponse {
         status: response.status_code(),
-        headers,
         body: Some(STANDARD.encode(bytes)),
     };
     Response::from_json(&answer)
