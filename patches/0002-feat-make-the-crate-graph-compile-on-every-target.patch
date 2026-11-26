@@ -1,7 +1,7 @@
-From 0ae9af3a042e8d4b38fff78c0c9a1d3e435df09b Mon Sep 17 00:00:00 2001
+From fb9f6afdb11d83901d432a4f47f4f1a3c32b2c88 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:36:22 +0000
-Subject: [PATCH 02/24] feat: make the crate graph compile on every target
+Subject: [PATCH] feat: make the crate graph compile on every target
 
 Every module the browser cannot link gains a web twin behind cfg, so
 the graph builds for wasm32-unknown-unknown while the native build
@@ -13,22 +13,22 @@ stays unchanged. The twins keep the shared API surface and answer
  src/app/calls.rs               |   3 +-
  src/app_lock.rs                |   3 +-
  src/appearance.rs              |   4 +-
- src/archive.rs                 |  37 +------
- src/archive/broadcast_lists.rs |  21 ++--
+ src/archive.rs                 |  37 +-------
+ src/archive/broadcast_lists.rs |  21 ++---
  src/archive/chat_export.rs     |   8 +-
  src/archive/favorites.rs       |   9 +-
  src/archive/pins.rs            |  25 +----
  src/archive/polls.rs           |  15 +--
  src/archive/stars.rs           |  10 +-
  src/archive/stickers.rs        |  13 +--
- src/archive_types.rs           | 116 ++++++++++++++++++++++
+ src/archive_types.rs           | 116 +++++++++++++++++++++++
  src/backend/read_sync.rs       |   5 +-
  src/demo.rs                    |  36 +++----
  src/demo/tour/calls.rs         |   3 +-
  src/demo/tour/session.rs       |   2 +-
  src/file.rs                    |  20 ++++
  src/file/native.rs             |   1 +
- src/file/web.rs                | 171 +++++++++++++++++++++++++++++++++
+ src/file/web.rs                | 166 +++++++++++++++++++++++++++++++++
  src/geo.rs                     |  10 +-
  src/lib.rs                     |  14 +++
  src/model.rs                   |   2 +-
@@ -41,7 +41,7 @@ stays unchanged. The twins keep the shared API surface and answer
  src/util.rs                    |  13 ++-
  src/video_rate.rs              |   3 +-
  src/wallpaper.rs               |  10 +-
- 33 files changed, 465 insertions(+), 181 deletions(-)
+ 33 files changed, 460 insertions(+), 181 deletions(-)
  create mode 100644 src/archive_types.rs
  create mode 100644 src/file.rs
  create mode 100644 src/file/native.rs
@@ -956,22 +956,17 @@ index 0000000..7dcafea
 +pub use fastframe_file::{Access, FLUSH_TIMEOUT, Writer, write, write_private, write_with};
 diff --git a/src/file/web.rs b/src/file/web.rs
 new file mode 100644
-index 0000000..01bdeb9
+index 0000000..6c3855f
 --- /dev/null
 +++ b/src/file/web.rs
-@@ -0,0 +1,171 @@
-+//! The browser implementation: small state over `localStorage`, with the
-+//! same write-a-sibling-then-move discipline as a filesystem.
+@@ -0,0 +1,166 @@
++//! Browser file storage: small state over `localStorage`, with the
++//! write-a-sibling-then-move discipline of a filesystem.
 +//!
-+//! What the browser keeps for the app between visits splits in two: the
-+//! device store lives on the OPFS sahpool the backend installs, and
-+//! everything small and textual, settings and the account roster, lives
-+//! here, on the origin's `localStorage`, which is synchronous, shared by
-+//! every agent of the origin, and survives reloads and restarts. The key
-+//! is the path itself, namespaced by the app, so the paths module's
-+//! virtual tree maps straight onto it; binary media is no business of
-+//! this twin (it never survives a reload on a browser anyway, the
-+//! archive re-fetches it).
++//! Storage splits in two: the device store lives on the OPFS sahpool the
++//! backend installs, everything small and textual lives here. The key
++//! is the path itself, so the paths module's virtual tree maps straight
++//! onto it; binary media is the archive's job, not this twin's.
 +
 +use std::path::Path;
 +use std::time::Duration;

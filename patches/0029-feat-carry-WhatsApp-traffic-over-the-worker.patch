@@ -1,4 +1,4 @@
-From 6709a7abfced51926b865d7e2e8f304ac166f9c7 Mon Sep 17 00:00:00 2001
+From a016ade1bd65ad914d43ef0f9ac947dc099829e1 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Thu, 26 Nov 2026 16:01:58 +0000
 Subject: [PATCH] feat: carry WhatsApp traffic over the worker
@@ -12,54 +12,57 @@ direct fetches cannot work regardless. Both endpoints carry only the
 bytes and metadata the worker cannot help seeing; the keys stay in
 the browser.
 ---
- Cargo.toml           |   5 ++
- src/transport/web.rs |  34 +++++++--
- src/wasm_support.rs  | 162 +++++++++++++++++++++++++++++++++----------
- 3 files changed, 160 insertions(+), 41 deletions(-)
+ Cargo.toml           |   4 +
+ src/transport/web.rs |  47 ++++++----
+ src/wasm_support.rs  | 205 +++++++++++++++++++++++++++----------------
+ 3 files changed, 163 insertions(+), 93 deletions(-)
 
 diff --git a/Cargo.toml b/Cargo.toml
-index d36f557..a2634e9 100644
+index d36f557..345ee47 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -280,6 +280,11 @@ web-sys = { version = "0.3", features = [
+@@ -280,6 +280,10 @@ web-sys = { version = "0.3", features = [
      "WorkerOptions",
      "WorkerType",
      "DedicatedWorkerGlobalScope",
-+    # The parent interface owns the members a worker scope answers with
-+    # (location, fetch); the child only reaches them through it, and the
-+    # worker location type comes with it.
++    # WorkerGlobalScope owns location and fetch; WorkerLocation is its
++    # return type.
 +    "WorkerGlobalScope",
 +    "WorkerLocation",
      "Notification",
      "NotificationOptions",
      "NotificationPermission",
 diff --git a/src/transport/web.rs b/src/transport/web.rs
-index f239ccb..3046278 100644
+index f239ccb..e45cf24 100644
 --- a/src/transport/web.rs
 +++ b/src/transport/web.rs
-@@ -1,7 +1,9 @@
- //! The WebSocket transport the browser backend dials WhatsApp through.
+@@ -1,12 +1,8 @@
+-//! The WebSocket transport the browser backend dials WhatsApp through.
++//! WebSocket transport dialing the worker's relay, not WhatsApp: the
++//! browser never opens a WhatsApp connection.
  //!
 -//! The desktop's transport factory owns TCP sockets and TLS; the browser
 -//! owns both for wss://, so the web twin hands the dialing to the page's
-+//! The browser never speaks to WhatsApp itself: the worker's relay owns the
-+//! upstream socket, so WhatsApp sees the worker's egress address rather than
-+//! the client's, and the browser's own socket is same-origin, the one origin
-+//! the page already trusts. The web twin hands the dialing to the page's
- //! own WebSocket and only translates between its callbacks and the
- //! `(Arc<dyn Transport>, Receiver<TransportEvent>)` pair the protocol
- //! library expects. A connection is announced first, then whatever the
-@@ -17,7 +19,8 @@ use whatsapp_rust::transport::{Transport, TransportEvent, TransportFactory};
+-//! own WebSocket and only translates between its callbacks and the
+-//! `(Arc<dyn Transport>, Receiver<TransportEvent>)` pair the protocol
+-//! library expects. A connection is announced first, then whatever the
+-//! socket receives, and a close or failed dial is the disconnect the
+-//! library's reconnect loop knows how to handle.
++//! Failed dials and closes surface as `Disconnected` events; the
++//! library's reconnect loop owns the retrying.
+ 
+ use std::sync::Arc;
+ 
+@@ -17,7 +13,7 @@ use whatsapp_rust::transport::{Transport, TransportEvent, TransportFactory};
  use whatsapp_rust::wacore::net::DisconnectReason;
  use whatsapp_rust::wacore::net::WHATSAPP_WEB_WS_URLS;
  
 -/// Dials the WhatsApp WebSocket hosts, first answer wins.
-+/// Dials the worker's relay for each of the WhatsApp WebSocket hosts,
-+/// first answer wins.
++/// Dials the relay for each WhatsApp host; first answer wins.
  pub struct WebTransportFactory;
  
  impl WebTransportFactory {
-@@ -41,7 +44,8 @@ impl TransportFactory for WebTransportFactory {
+@@ -41,32 +37,48 @@ impl TransportFactory for WebTransportFactory {
          let (sink, events) = async_channel::unbounded();
          let mut last = String::new();
          for url in WHATSAPP_WEB_WS_URLS {
@@ -69,7 +72,11 @@ index f239ccb..3046278 100644
              match WebTransport::dial(&url, sink.clone()) {
                  Ok(transport) => {
                      let _ = sink.try_send(TransportEvent::Connected);
-@@ -53,11 +57,31 @@ impl TransportFactory for WebTransportFactory {
+                     return Ok((Arc::new(transport), events));
+                 }
+-                // A rejected dial is normal on a network that filters the
+-                // host; the next one is tried.
+                 Err(error) => last = format!("{url}: {error:?}"),
              }
          }
          Err(anyhow::anyhow!(
@@ -79,9 +86,7 @@ index f239ccb..3046278 100644
      }
  }
  
-+/// The relay endpoint this page's own origin serves for `target`. The
-+/// origin's WebSocket scheme carries the same origin, http or https, the
-+/// page itself loaded with.
++/// Relay URL for `target` on this page's origin, scheme swapped to ws.
 +fn relay_url(target: &str) -> Result<String, anyhow::Error> {
 +    let origin = crate::wasm_support::scope_origin()?;
 +    let ws_origin = match origin.strip_prefix("https://") {
@@ -102,31 +107,56 @@ index f239ccb..3046278 100644
  pub struct WebTransport {
      socket: WebSocket,
      sink: async_channel::Sender<TransportEvent>,
+ }
+ 
+ impl WebTransport {
+-    /// Opens the socket and wires its events into the channel. The
+-    /// callbacks stay alive for the socket's lifetime: the browser holds
+-    /// the JS functions, and each keeps its Rust closure alive with it.
++    /// Wires the socket's events into the channel; the closures are
++    /// forgotten into the socket below.
+     fn dial(
+         url: &str,
+         sink: async_channel::Sender<TransportEvent>,
+@@ -109,8 +121,7 @@ impl WebTransport {
+         socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+         socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+         socket.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+-        // The socket now owns the JS-side handlers; forgetting the Rust
+-        // closures leaks nothing beyond them, one allocation per socket.
++        // Handlers live with the socket; the closures leak with it.
+         std::mem::forget(on_message);
+         std::mem::forget(on_close);
+         std::mem::forget(on_error);
 diff --git a/src/wasm_support.rs b/src/wasm_support.rs
-index 8f09bf6..e27611d 100644
+index 8f09bf6..6486262 100644
 --- a/src/wasm_support.rs
 +++ b/src/wasm_support.rs
-@@ -1,12 +1,14 @@
- //! The wasm host pieces the protocol library needs: a `Runtime` that
- //! spawns on the page's own event loop, and an `HttpClient` that fetches
+@@ -1,17 +1,10 @@
+-//! The wasm host pieces the protocol library needs: a `Runtime` that
+-//! spawns on the page's own event loop, and an `HttpClient` that fetches
 -//! through the page's own network stack.
-+//! through the page's own worker.
++//! Wasm host layer for the protocol library: `Runtime`, `HttpClient`,
++//! clocks, console logger.
  //!
- //! The desktop host gives the library a multi-thread tokio runtime and
+-//! The desktop host gives the library a multi-thread tokio runtime and
 -//! ureq; the browser gives `spawn_local` and `fetch`, and CORS: WhatsApp's
 -//! media hosts answer the web origin, which is what a browser client runs
 -//! on. Redirects are answered, not followed, exactly as the trait asks,
 -//! which the browser does with `redirect: "manual"`.
-+//! ureq; the browser gives `spawn_local` and `fetch`. WhatsApp's media
-+//! hosts answer no CORS headers to this origin and the client's address
-+//! stays behind the worker's egress, so every HTTP request goes to the
-+//! same-origin proxy, which opens the WhatsApp endpoint on the client's
-+//! behalf and answers redirects rather than following them, exactly as
-+//! the trait asks.
- //!
- //! A spawned future cannot be cancelled once the page has taken it, so
- //! the abort handle is a flag the wrapper checks on every poll; a payload
-@@ -22,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+-//!
+-//! A spawned future cannot be cancelled once the page has taken it, so
+-//! the abort handle is a flag the wrapper checks on every poll; a payload
+-//! that never wakes again is not cancellable. Everything else (sleep,
+-//! yields) is a promise the microtask queue runs.
++//! HTTP goes through the same-origin proxy: WhatsApp's media hosts send
++//! no CORS headers, and the proxy keeps the client's address behind the
++//! worker's egress. `spawn_local` cannot cancel a future it has taken,
++//! so abort is a flag the wrapper checks on every poll.
+ 
+ use std::future::Future;
+ use std::pin::Pin;
+@@ -22,25 +15,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
  use std::task::{Context, Poll};
  
  use async_trait::async_trait;
@@ -134,24 +164,130 @@ index 8f09bf6..e27611d 100644
  use wasm_bindgen::JsCast as _;
  use whatsapp_rust::wacore::net::{HttpClient, HttpRequest, HttpResponse};
  use whatsapp_rust::wacore::runtime::{AbortHandle, Runtime};
-@@ -179,45 +182,132 @@ impl Future for Abortable {
+ use whatsapp_rust::wacore::time::{MonotonicProvider, TimeProvider};
+ 
+-/// Locks a mutex the wasm twins share with tasks the page runs. A
+-/// poisoned lock means a task panicked while holding it, so the state
+-/// behind the mutex is broken; the page fails fast instead of continuing
+-/// on it.
++/// A poisoned lock means a task panicked holding it; the state behind
++/// it is broken.
+ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+     mutex
+         .lock()
+         .expect("a task panicked while holding a shared lock")
+ }
+ 
+-/// The console logger the browser app installs: one line per record,
+-/// level and target from the facade, routed to the matching console
+-/// channel. Debug and trace stay off the console; the page's own devtools
+-/// carry them when needed.
++/// Debug and trace stay off the console; devtools carry them.
+ struct ConsoleLogger;
+ 
+ static CONSOLE_LOGGER: ConsoleLogger = ConsoleLogger;
+@@ -66,15 +55,13 @@ impl log::Log for ConsoleLogger {
+     fn flush(&self) {}
+ }
+ 
+-/// Installs the console logger. The first install wins, so a second call
+-/// (the worker role after the page's, for instance) changes nothing.
++/// First install wins; both roles call this from their own context.
+ pub fn install_logger() {
+     let _ = log::set_logger(&CONSOLE_LOGGER);
+     log::set_max_level(log::LevelFilter::Info);
+ }
+ 
+-/// The page's wall clock: `Date.now()`, milliseconds since the epoch, on
+-/// every scope the backend runs in (window and worker alike).
++/// `Date.now()` works on window and worker scopes alike.
+ struct JsWallClock;
+ 
+ impl TimeProvider for JsWallClock {
+@@ -83,8 +70,7 @@ impl TimeProvider for JsWallClock {
+     }
+ }
+ 
+-/// The page's monotonic clock: `performance.now()`, which never moves
+-/// backwards, read through web-time so both scopes carry it.
++/// `performance.now()` through web-time, on both scopes.
+ struct JsMonotonicClock {
+     epoch: web_time::Instant,
+ }
+@@ -95,11 +81,9 @@ impl MonotonicProvider for JsMonotonicClock {
+     }
+ }
+ 
+-/// Installs the page's clocks. Without them wacore's wasm defaults answer
+-/// a frozen epoch: every timestamp stamps 1970 and every elapsed-time
+-/// check reads zero, so the library's watchdogs and backoffs never fire.
+-/// The first install wins, so a second call changes nothing; call this
+-/// before the first timestamp, which the entry point does.
++/// wacore's wasm defaults answer a frozen epoch until providers are
++/// installed: timestamps stamp 1970, elapsed checks read zero. First
++/// install wins; call before the first timestamp.
+ pub fn install_time_providers() {
+     if let Err(error) = whatsapp_rust::wacore::time::set_time_provider(JsWallClock) {
+         log::warn!("could not install the wall clock: {error}");
+@@ -111,18 +95,16 @@ pub fn install_time_providers() {
+     }
+ }
+ 
+-/// The host of a browser backend: everything runs on the page's event
+-/// loop, one task at a time, so the tight-loop yields ask for a step every
+-/// item.
++/// Single-threaded host: every task runs on the page's event loop, so
++/// yield_frequency is 1.
+ pub struct WebRuntime;
+ 
+ #[async_trait(?Send)]
+ impl Runtime for WebRuntime {
+     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> AbortHandle {
+-        // The page cannot cancel a future it has taken; the handle flags
+-        // the request, and the wrapper stops polling the payload at its
+-        // next wakeup. A payload that never wakes again is not
+-        // cancellable, which is the wasm contract the module doc states.
++        // spawn_local cannot cancel a future it has taken: the wrapper
++        // checks the flag on every poll and drops the payload at its
++        // next wakeup, which never comes for one that never wakes.
+         let stop = Arc::new(AtomicBool::new(false));
+         let task = Abortable {
+             future,
+@@ -140,8 +122,7 @@ impl Runtime for WebRuntime {
+     }
+ 
+     fn spawn_blocking(&self, f: Box<dyn FnOnce() + 'static>) -> Pin<Box<dyn Future<Output = ()>>> {
+-        // There is no thread to block: the work runs inline, which is
+-        // what the library's wasm build expects its hosts to do.
++        // No thread to block; the wasm build expects hosts to run inline.
+         Box::pin(async move { f() })
+     }
+ 
+@@ -159,9 +140,8 @@ impl Runtime for WebRuntime {
+     }
+ }
+ 
+-/// A spawned payload plus the flag its abort handle raises: the payload's
+-/// own waker drives every poll, so an idle payload costs nothing while a
+-/// cancelled one finishes on its next wakeup instead of running on.
++/// Stop flag the abort handle raises; the payload's own waker drives
++/// every poll.
+ struct Abortable {
+     future: Pin<Box<dyn Future<Output = ()> + 'static>>,
+     stop: Arc<AtomicBool>,
+@@ -179,45 +159,120 @@ impl Future for Abortable {
      }
  }
  
 -/// Fetches through the page: WhatsApp's CDN and media hosts answer the
 -/// browser origin directly, and redirects come back as the 3xx the core
 -/// wants to see instead of being followed.
-+/// Fetches through the page's own worker: every request goes to the
-+/// same-origin proxy, which opens the WhatsApp endpoint on the client's
-+/// behalf. WhatsApp's media hosts answer no CORS headers to this origin,
-+/// and the client's address stays behind the worker's egress, exactly as
-+/// the chat socket's relay keeps it. Redirects are answered, not
-+/// followed, which the proxy keeps so the core can validate a redirect's
-+/// target itself.
++/// Posts every request to the same-origin proxy. Media hosts send no
++/// CORS headers to a browser origin, and redirects stay answered for
++/// the core to validate.
  pub struct FetchHttpClient;
  
-+/// One request as the proxy carries it: the target URL, the method, the
-+/// headers, and the body in base64.
++/// Body is base64.
 +#[derive(serde::Serialize)]
 +struct ProxiedRequest<'a> {
 +    url: &'a str,
@@ -160,10 +296,7 @@ index 8f09bf6..e27611d 100644
 +    body: Option<&'a str>,
 +}
 +
-+/// One answer as the proxy carries it: the upstream status and the
-+/// upstream body in base64. The proxy also reports the upstream headers;
-+/// this client has no use for them today, so they stay an envelope field
-+/// serde passes by.
++/// Body is base64.
 +#[derive(serde::Deserialize)]
 +struct ProxiedResponse {
 +    status: u16,
@@ -206,7 +339,9 @@ index 8f09bf6..e27611d 100644
 -        let headers = fetch_request.headers();
 -        for (name, value) in &request.headers {
 -            let _ = headers.set(name, value);
-+        let _ = fetch_request.headers().set("content-type", "application/json");
++        let _ = fetch_request
++            .headers()
++            .set("content-type", "application/json");
 +        let answer = fetch_through_scope(&fetch_request).await?;
 +        if answer.status() != 200 {
 +            return Err(anyhow::anyhow!(
@@ -243,8 +378,7 @@ index 8f09bf6..e27611d 100644
 +    }
 +}
 +
-+/// The origin this backend runs on: the page's own, or the worker's when
-+/// the backend runs in one.
++/// Origin this backend runs on: the page's or the worker's.
 +pub fn scope_origin() -> Result<String, anyhow::Error> {
 +    if let Some(window) = web_sys::window() {
 +        return window
@@ -253,12 +387,11 @@ index 8f09bf6..e27611d 100644
 +            .map(String::from)
 +            .map_err(|error| anyhow::anyhow!("no origin to proxy through: {error:?}"));
 +    }
-+    // WorkerLocation answers its origin as the string itself, unlike
-+    // Location's promise of one.
++    // WorkerLocation::origin returns String; Location's returns a promise.
 +    Ok(worker_scope()?.location().origin())
 +}
 +
-+/// Fetches through the page: the window's or the worker's own fetch.
++/// Fetches through whichever scope this runs in.
 +async fn fetch_through_scope(request: &web_sys::Request) -> anyhow::Result<web_sys::Response> {
 +    let promise = if let Some(window) = web_sys::window() {
 +        window.fetch_with_request(request)
@@ -273,20 +406,16 @@ index 8f09bf6..e27611d 100644
 +        .map_err(|_| anyhow::anyhow!("the fetch answered something else"))
 +}
 +
-+/// The worker scope this backend runs in, when it runs in one. web-sys
-+/// keeps inherited members on the parent interface, so `location` and
-+/// `fetch` answer through `WorkerGlobalScope` either way.
++/// Worker scope for fetch and location; web-sys keeps inherited members
++/// on the parent interface.
 +fn worker_scope() -> Result<web_sys::WorkerGlobalScope, anyhow::Error> {
 +    let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global()
 +        .dyn_into()
 +        .map_err(|_| anyhow::anyhow!("the backend runs in neither a window nor a worker"))?;
-+    // The scope answers to several inherited interfaces; the worker's own
-+    // members live on this one.
 +    let worker: &web_sys::WorkerGlobalScope = scope.as_ref();
 +    Ok(worker.clone())
 +}
 +
-+/// Reads a response's body as bytes.
 +async fn read_body(response: &web_sys::Response) -> Vec<u8> {
 +    match response.array_buffer() {
 +        Ok(buffer) => match wasm_bindgen_futures::JsFuture::from(buffer).await {

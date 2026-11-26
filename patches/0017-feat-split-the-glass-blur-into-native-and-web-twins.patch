@@ -1,7 +1,7 @@
-From 339cc83c1190a7820cebd720d16629ed613e4c89 Mon Sep 17 00:00:00 2001
+From 15c40bb86634635f7001d9ffad50c4d2cf6290dc Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:51 +0000
-Subject: [PATCH 17/24] feat: split the glass blur into native and web twins
+Subject: [PATCH] feat: split the glass blur into native and web twins
 
 The desktop blurs through two glow passes per rendering context.
 The browser's own compositor frosts the page, so the web twin draws
@@ -688,12 +688,12 @@ index 0000000..e5a4974
 +}
 diff --git a/src/ui/glass/web.rs b/src/ui/glass/web.rs
 new file mode 100644
-index 0000000..17c2694
+index 0000000..01735fe
 --- /dev/null
 +++ b/src/ui/glass/web.rs
 @@ -0,0 +1,8 @@
-+//! The browser glass: a translucent rect. The page's own backdrop blur,
-+//! which the styles layer will ask for, does the frosting.
++//! Browser glass: a translucent rect; the page's backdrop blur does the
++//! frosting.
 +
 +/// A translucent rect in place of the desktop's blur pass.
 +pub fn shape(rect: egui::Rect, fade: f32) -> egui::Shape {

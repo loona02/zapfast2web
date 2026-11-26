@@ -1,7 +1,7 @@
-From f88a92391567a628a451082d164225a8ccf0bc4d Mon Sep 17 00:00:00 2001
+From cddab8a44627844b5e9cf74475d7d21e9c4798c5 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:39:19 +0000
-Subject: [PATCH 13/24] feat: split audio into native and web twins
+Subject: [PATCH] feat: split audio into native and web twins
 
 The desktop plays and records voice messages through fastframe-audio
 and rodio. The web twin records through MediaRecorder with an
@@ -13,8 +13,8 @@ natively so no stretched copy is needed.
  src/audio/native.rs                  | 1610 +++++++++++++++++++++++++
  src/audio/{ => native}/microphone.rs |    3 +-
  src/audio/{ => native}/output.rs     |    2 +-
- src/audio/web.rs                     |  684 +++++++++++
- 5 files changed, 2310 insertions(+), 1612 deletions(-)
+ src/audio/web.rs                     |  677 +++++++++++
+ 5 files changed, 2303 insertions(+), 1612 deletions(-)
  create mode 100644 src/audio/native.rs
  rename src/audio/{ => native}/microphone.rs (99%)
  rename src/audio/{ => native}/output.rs (99%)
@@ -3305,26 +3305,19 @@ index 1823c5e..5b1fec3 100644
          mix.configure(48_000, 2);
 diff --git a/src/audio/web.rs b/src/audio/web.rs
 new file mode 100644
-index 0000000..5fbd941
+index 0000000..a64711c
 --- /dev/null
 +++ b/src/audio/web.rs
-@@ -0,0 +1,684 @@
+@@ -0,0 +1,677 @@
 +//! Browser voice messages: the same recording API the desktop's rodio
 +//! path offers, over the page's own audio devices.
 +//!
-+//! Recording opens the microphone through `getUserMedia`: a `MediaRecorder`
-+//! captures the take as encoded chunks while an `AnalyserNode` beside it
-+//! feeds the live levels the waveform steps through. Stopping the take
-+//! assembles the chunks and decodes them once with `decodeAudioData`; the
-+//! mono samples, resampled from the context's own rate to `voice::RATE`,
-+//! land in the outcome slot, which the app polls because the browser
-+//! decodes asynchronously (the desktop's `finish` joins a thread; the page
-+//! has none to join).
-+//!
-+//! Playback answers through the same API with a `decodeAudioData` player
-+//! behind it, which the browser's own codecs decode. `std::fs::read`
-+//! cannot load a message's audio bytes on wasm, so a play request fails
-+//! with that read error.
++//! `getUserMedia` opens the microphone, `MediaRecorder` captures the
++//! take, an `AnalyserNode` beside it feeds the live levels. The browser
++//! decodes asynchronously, so the app polls the outcome slot instead of
++//! joining a thread like the desktop's `finish`. `std::fs::read` cannot
++//! load a message's audio bytes on wasm, so a play request fails with
++//! that read error.
 +
 +use std::path::Path;
 +use std::sync::{Arc, Mutex};

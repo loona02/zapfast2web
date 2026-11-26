@@ -1,7 +1,7 @@
-From af42be766622de931c3254db55b6d73af4e76bf3 Mon Sep 17 00:00:00 2001
+From 0c19361b9c05bb002d3279b93f8d3634351ef2b6 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <moonlighthowling666@duck.com>
 Date: Tue, 24 Nov 2026 02:37:12 +0000
-Subject: [PATCH 3/3] feat: run the messaging loop in the browser
+Subject: [PATCH] feat: run the messaging loop in the browser
 
 Open the message archive over the sahpool after the device store, and
 drive the live message, receipt, and history-sync events the desktop
@@ -13,8 +13,8 @@ pins, or contact writes; group receipts land with the second pass.
 ---
  src/backend.rs           |    2 +-
  src/backend/read_sync.rs |    2 +-
- src/backend_web.rs       | 1415 +++++++++++++++++++++++++++++++++++++-
- 3 files changed, 1411 insertions(+), 8 deletions(-)
+ src/backend_web.rs       | 1527 +++++++++++++++++++++++++++++++++++---
+ 3 files changed, 1443 insertions(+), 88 deletions(-)
 
 diff --git a/src/backend.rs b/src/backend.rs
 index 0838014..dc065af 100644
@@ -43,12 +43,35 @@ index 5c8a96a..a717339 100644
      in_flight: Option<(ChatId, i64, bool)>,
      retry_at: Option<Instant>,
 diff --git a/src/backend_web.rs b/src/backend_web.rs
-index 8af0a8d..89aed07 100644
+index 8af0a8d..43e5c03 100644
 --- a/src/backend_web.rs
 +++ b/src/backend_web.rs
-@@ -17,12 +17,22 @@
- //! interface keeps its offline-mode look until then, as the desktop
- //! does while its archive is locked.
+@@ -1,41 +1,36 @@
+-//! The browser backend: the same protocol library the desktop worker
+-//! drives, on the page's own event loop.
++//! Browser backend: the protocol library on the page's event loop, with
++//! `spawn_local` instead of a worker thread and the device store on the
++//! OPFS sahpool VFS instead of the desktop's archive (in memory where
++//! the install fails).
+ //!
+-//! The desktop's backend is a thread with a multi-thread tokio runtime
+-//! and the SQLCipher archive; the browser has neither. What it has is
+-//! `wasm_bindgen_futures::spawn_local`, a WebSocket the page dials
+-//! itself, and the protocol library's wasm build, whose device store is
+-//! SQLite on the OPFS sahpool VFS this module installs (an in-memory
+-//! database on contexts where the install fails).
+-//!
+-//! So the bridge runs the worker's shape without the worker's mass:
+-//! a spawned local task owns a `Bot`, forwards the commands the Bot
+-//! itself answers (`Reconnect`, `Unlink`, `Shutdown`) and maps the
+-//! link events, the pairing QR first of all, onto the same
+-//! [`Event::Link`] statuses the app already draws. Every other command
+-//! waits for the archive, which the browser build does not have; the
+-//! interface keeps its offline-mode look until then, as the desktop
+-//! does while its archive is locked.
++//! The loop mirrors the native worker's shape: a spawned task owns a
++//! `Bot` and maps link events onto the same [`Event::Link`] statuses
++//! the app draws.
  
 +use std::str::FromStr as _;
  use std::sync::{Arc, OnceLock};
@@ -68,9 +91,56 @@ index 8af0a8d..89aed07 100644
 +use whatsapp_rust::wacore_binary::jid::JidExt as _;
 +use whatsapp_rust::waproto::buffa::Message as _;
  
- /// The one context every waker of this page repaints through. The web
- /// crate installs it once the WebRunner exists; until then, and in a
-@@ -81,7 +91,7 @@ impl Backend {
+-/// The one context every waker of this page repaints through. The web
+-/// crate installs it once the WebRunner exists; until then, and in a
+-/// worker where no window ever will, wakers are simply silent.
++/// Repaint context; unset in a worker, where wakers stay silent.
+ static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
+ 
+-/// Wakes the interface: repaints through the app's `egui::Context`.
+-///
+-/// The desktop's waker is a condvar; the browser's is a repaint request,
+-/// because the page paints on its own animation frames anyway.
++/// Repaints through [`CONTEXT`]; the page paints on its own frames.
+ #[derive(Clone, Default)]
+ pub struct Waker(
+-    /// Held only so clones share something; wake reads the shared context.
++    /// Clones share only this; wake reads the context slot.
+     #[cfg_attr(target_family = "wasm", allow(dead_code))]
+     Arc<()>,
+ );
+@@ -47,8 +42,7 @@ impl Waker {
+         }
+     }
+ 
+-    /// Wakes the interface after `delay`; the browser's own frame pacing
+-    /// draws the next frame anyway.
++    /// Repaints after `delay`; frame pacing covers the rest.
+     pub fn wake_after(&self, delay: std::time::Duration) {
+         if let Some(context) = CONTEXT.get() {
+             context.request_repaint_after(delay);
+@@ -56,10 +50,7 @@ impl Waker {
+     }
+ }
+ 
+-/// Installs the context every waker repaints through. The web crate calls
+-/// this with the runner's context; the first call wins, because the
+-/// context a window runs in does not change. Every waker sees it,
+-/// including ones made before: they all read the same slot.
++/// First call wins; the runner's context never changes.
+ pub fn set_context(context: egui::Context) {
+     let _ = CONTEXT.set(context);
+ }
+@@ -74,14 +65,12 @@ pub struct Backend {
+ 
+ impl Backend {
+     pub fn spawn(dirs: crate::paths::AccountDirs, waker: Waker) -> Self {
+-        // A window with module workers hosts the backend in one, and the
+-        // page's half of the bridge stands in here; a worker (no window),
+-        // a forced main thread, or an old browser runs the backend in
+-        // place.
++        // Backend lives in a worker when the browser has module workers;
++        // otherwise in place.
          if let Some(bridged) = worker_bridge(&waker) {
              return bridged;
          }
@@ -79,7 +149,7 @@ index 8af0a8d..89aed07 100644
          let (event_tx, event_rx) = std::sync::mpsc::channel();
          let (startup, started) = tokio::sync::oneshot::channel();
          let shutdown_waker = waker.clone();
-@@ -89,7 +99,7 @@ impl Backend {
+@@ -89,7 +78,7 @@ impl Backend {
              if started.await.is_err() {
                  return;
              }
@@ -88,7 +158,64 @@ index 8af0a8d..89aed07 100644
          });
          Self {
              commands: command_tx,
-@@ -233,6 +243,15 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+@@ -117,20 +106,18 @@ impl Backend {
+         self.offline
+     }
+ 
+-    /// Accepts a command. The link commands reach the Bot; the rest
+-    /// waits for the archive.
++    /// Link commands reach the Bot; the rest waits for the archive.
+     pub fn send(&self, command: Command) {
+         let _ = self.commands.send(command);
+     }
+ 
+-    /// Switches offline mode: the flag the interface reads; the loop
+-    /// drops the connection once the archive gives it one to keep.
++    /// Interface flag; the loop drops the connection once it has one to
++    /// keep.
+     pub fn set_offline(&mut self, offline: bool) {
+         self.offline = offline;
+     }
+ 
+-    /// The startup permit: spent the moment the app is ready to show
+-    /// itself, which lets the bridge begin.
++    /// Spent once the app is ready to show itself; lets the bridge begin.
+     pub fn take_startup(&mut self) -> Option<tokio::sync::oneshot::Sender<()>> {
+         self.startup.take()
+     }
+@@ -143,9 +130,8 @@ impl Backend {
+         let _ = self.commands.send(Command::Shutdown);
+     }
+ 
+-    /// The local loop quits on `Shutdown` without a reply, as the
+-    /// desktop's thread join is: the browser tears the page down with
+-    /// everything in it, so there is nothing to wait for.
++    /// Shutdown quits without a reply; the page teardown takes the loop
++    /// with it.
+     pub fn wait_for_shutdown(&mut self, _deadline: Instant) -> bool {
+         true
+     }
+@@ -194,16 +180,14 @@ impl Backend {
+     }
+ }
+ 
+-/// The page's half of the worker bridge, or `None` when this thread is
+-/// where the backend runs: no window (this IS the worker), no `Worker`
+-/// constructor, or `?runtime=main` asking for the fallback.
++/// Page half of the worker bridge, or `None` when this thread hosts the
++/// backend.
+ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+     let window = web_sys::window()?;
+     if forced_main_thread() || !worker_constructor(&window) {
+         return None;
+     }
+-    // A module worker: worker.js imports the bindings with an ES import,
+-    // which a classic worker cannot parse.
++    // Module worker; a classic worker cannot parse the ES import.
+     let options = web_sys::WorkerOptions::new();
+     options.set_type(web_sys::WorkerType::Module);
+     let worker = web_sys::Worker::new_with_options("worker.js", &options).ok()?;
+@@ -233,6 +217,15 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
                  Command::Reconnect => Some(wire::WireCommand::Reconnect),
                  Command::Unlink => Some(wire::WireCommand::Unlink),
                  Command::Shutdown => Some(wire::WireCommand::Shutdown),
@@ -104,18 +231,32 @@ index 8af0a8d..89aed07 100644
                  _ => None,
              };
              if let Some(wire) = wire
-@@ -264,10 +283,969 @@ fn worker_constructor(window: &web_sys::Window) -> bool {
+@@ -247,7 +240,7 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+     Some(Backend::bridge(command_tx, event_rx))
+ }
+ 
+-/// Whether the query string pins the backend to the window's thread.
++/// Whether `?runtime=main` pins the backend to the main thread.
+ pub fn forced_main_thread() -> bool {
+     web_sys::window()
+         .and_then(|window| window.location().search().ok())
+@@ -255,8 +248,7 @@ pub fn forced_main_thread() -> bool {
          .unwrap_or(false)
  }
  
-+/// The loop's own state: the archive plus what the handlers read.
-+///
-+/// The native worker carries this on its `Worker`; the browser backend has
-+/// no worker struct, so the loop state rides beside it with the same
-+/// posture: the archive is disposable only through failure, identities are
-+/// remembered when the protocol library states them, and every handler
-+/// mirrors the native path with the parts the first pass keeps (no polls,
-+/// stickers, pins, or contact writes).
+-/// Whether this browser has the `Worker` constructor, which module
+-/// workers ship with.
++/// Whether the browser ships module workers.
+ fn worker_constructor(window: &web_sys::Window) -> bool {
+     let global: wasm_bindgen::JsValue = window.into();
+     js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("Worker"))
+@@ -264,10 +256,964 @@ fn worker_constructor(window: &web_sys::Window) -> bool {
+         .unwrap_or(false)
+ }
+ 
++/// Loop state: archive plus what the handlers read, carried beside the
++/// loop like the native worker's `Worker` carries it. Handlers mirror
++/// the native path minus polls, stickers, pins, and contact writes.
 +struct LoopState {
 +    archive: crate::archive::Archive,
 +    events: std::sync::mpsc::Sender<Event>,
@@ -1075,14 +1216,42 @@ index 8af0a8d..89aed07 100644
      waker: Waker,
  ) {
      let status = |status: LinkStatus, events: &std::sync::mpsc::Sender<Event>, waker: &Waker| {
-@@ -348,6 +1326,45 @@ async fn run(
+@@ -275,14 +1221,10 @@ async fn run(
+         waker.wake();
+     };
+ 
+-    // The store is the protocol library's wasm build on the OPFS sahpool
+-    // VFS: the pool's files survive a reload, so a linked device stays
+-    // linked. Installing the VFS is a once-per-agent step (it owns the
+-    // origin's sync-access-handle pool), and the sahpool asks for a
+-    // dedicated worker, which is where this backend runs when the
+-    // browser has one. On the main thread (`?runtime=main`, old
+-    // browsers) or any non-secure context the install fails, and the
+-    // store falls back to the in-memory database of an unlinked device.
++    // sahpool owns the origin's sync-access-handle pool, so the install
++    // is once per agent and wants a dedicated worker (where this backend
++    // runs when there is one); on the main thread or a non-secure
++    // context it fails and the store stays in memory.
+     static SAHPOOL: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+     SAHPOOL
+         .get_or_init(|| async {
+@@ -299,8 +1241,7 @@ async fn run(
+             }
+         })
+         .await;
+-    // The sahpool maps plain file names to its pool; path-shaped URLs
+-    // are a different VFS's spelling.
++    // sahpool maps plain names; path-shaped URLs belong to another VFS.
+     let session_db = dirs
+         .session_db()
+         .file_name()
+@@ -348,14 +1289,51 @@ async fn run(
      let handle = bot.spawn();
      status(LinkStatus::Connecting, &events, &waker);
  
-+    // The message archive over the same sahpool the session store rides:
-+    // a plain file name maps to the pool. A locked or unreadable archive
-+    // stops the backend before it connects, as the desktop's does, because
-+    // history sync replays once and a disposable archive would lose it.
++    // Same sahpool as the session store. A locked archive stops the
++    // backend before it connects: history sync replays once, a
++    // disposable archive would lose it.
 +    let archive_db = dirs
 +        .archive_db()
 +        .file_name()
@@ -1099,8 +1268,8 @@ index 8af0a8d..89aed07 100644
 +            return;
 +        }
 +    };
-+    // The loop's own command sender: spawned sends and read-sync results
-+    // reply through it, while the outer channel stays the page's.
++    // Loop's own sender for spawned sends and read-sync results; the
++    // outer channel stays the page's.
 +    let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel();
 +    let mut state = LoopState::new(archive, events.clone(), waker.clone(), loop_tx.clone());
 +    if state.me_pn.is_some() || state.me_lid.is_some() {
@@ -1109,8 +1278,7 @@ index 8af0a8d..89aed07 100644
 +    }
 +    state.emit_contacts();
 +    state.emit_chats();
-+    // Forward the outer commands into the loop channel so one select arm
-+    // drains both.
++    // One select arm drains both channels.
 +    let forward = async move {
 +        while let Some(command) = commands.recv().await {
 +            let _ = loop_tx.send(command);
@@ -1121,7 +1289,17 @@ index 8af0a8d..89aed07 100644
      loop {
          tokio::select! {
              event = wa_rx.recv() => {
-@@ -371,8 +1388,17 @@ async fn run(
+                 let Some(event) = event else { break };
+                 match event {
+                     whatsapp_rust::types::events::Event::PairingQrCode(qr) => {
+-                        // The prefix opens the phone camera at Linked
+-                        // devices; the page's own camera scans it too.
++                        // Opens the phone camera at Linked Devices; the
++                        // page's camera scans it too.
+                         let qr = format!(
+                             "{}{}",
+                             whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX,
+@@ -371,8 +1349,17 @@ async fn run(
                              &waker,
                          );
                      }
@@ -1139,7 +1317,7 @@ index 8af0a8d..89aed07 100644
                      }
                      whatsapp_rust::types::events::Event::Disconnected(reason) => {
                          status(
-@@ -381,10 +1407,21 @@ async fn run(
+@@ -381,10 +1368,21 @@ async fn run(
                              &waker,
                          );
                      }
@@ -1162,8 +1340,15 @@ index 8af0a8d..89aed07 100644
                  match command {
                      Some(Command::Shutdown) | None => {
                          let _ = handle.shutdown().await;
-@@ -400,6 +1437,25 @@ async fn run(
-                         // list the device.
+@@ -395,11 +1393,29 @@ async fn run(
+                         handle.client().reconnect().await;
+                     }
+                     Some(Command::Unlink) => {
+-                        // The logged-out event clears this side either
+-                        // way; a phone that never confirmed may still
+-                        // list the device.
++                        // Logged-out clears this side either way; the
++                        // phone may still list an unconfirmed device.
                          let _ = handle.client().logout().await;
                      }
 +                    Some(Command::SendText { chat, text, .. }) => {
@@ -1188,7 +1373,36 @@ index 8af0a8d..89aed07 100644
                      _ => {}
                  }
              }
-@@ -439,11 +1495,115 @@ pub mod wire {
+@@ -408,10 +1424,8 @@ async fn run(
+ }
+ 
+ impl Backend {
+-    /// A backend whose loop runs elsewhere (a worker): commands leave
+-    /// through the sender, events arrive through the receiver. The
+-    /// worker mode's page-side half; the worker itself calls
+-    /// [`Backend::spawn`] and forwards over the same channel pair.
++    /// Loop elsewhere (a worker): commands out, events in. Page half of
++    /// the pair the worker's [`Backend::spawn`] forwards to.
+     pub fn bridge(
+         commands: tokio::sync::mpsc::UnboundedSender<Command>,
+         events: std::sync::mpsc::Receiver<Event>,
+@@ -426,24 +1440,122 @@ impl Backend {
+ }
+ 
+ pub mod wire {
+-    //! The worker wire: what crosses `postMessage` between the page and the
+-    //! backend worker.
+-    //!
+-    //! The page and the worker are two instances of the same WebAssembly, but
+-    //! `Command` and `Event` are the app's own types with its model inside, and
+-    //! serializing all of them is a bigger change than the worker needs. The
+-    //! wire carries what the backend produces today, the link states, QR
+-    //! payload first of all, in plain shapes both sides map by hand, and
+-    //! grows as the worker answers more.
++    //! What crosses `postMessage`: plain shapes both sides map by hand.
++    //! Serializing the app's whole `Command`/`Event` model is a bigger
++    //! change than the worker needs; the wire grows with the backend.
+ 
      use serde::{Deserialize, Serialize};
  
      use super::{Event, LinkStatus};
@@ -1305,7 +1519,7 @@ index 8af0a8d..89aed07 100644
      }
  
      #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-@@ -523,6 +1683,54 @@ pub mod wire {
+@@ -523,6 +1635,54 @@ pub mod wire {
                  Event::Link(state) => Some(Self::Link {
                      state: state.into(),
                  }),
@@ -1360,7 +1574,7 @@ index 8af0a8d..89aed07 100644
                  _ => None,
              }
          }
-@@ -530,6 +1738,42 @@ pub mod wire {
+@@ -530,6 +1690,42 @@ pub mod wire {
          pub fn into_event(self) -> Event {
              match self {
                  Self::Link { state } => Event::Link(state.into()),
@@ -1403,7 +1617,7 @@ index 8af0a8d..89aed07 100644
              }
          }
      }
-@@ -540,5 +1784,164 @@ pub mod wire {
+@@ -540,5 +1736,164 @@ pub mod wire {
          Reconnect,
          Unlink,
          Shutdown,

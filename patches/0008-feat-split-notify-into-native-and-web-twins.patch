@@ -1,7 +1,7 @@
-From c36e60abdca84d6945de788f5c684753dd3a4699 Mon Sep 17 00:00:00 2001
+From fd6c888f709a2096b3e46611d480857366494dcc Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Sat, 21 Nov 2026 23:37:48 +0000
-Subject: [PATCH 08/24] feat: split notify into native and web twins
+Subject: [PATCH] feat: split notify into native and web twins
 
 Notifications go through the platform's service on the desktop and
 the Web Notifications API in the browser, where the permission is
@@ -11,8 +11,8 @@ stand empty on the web.
 ---
  src/notify.rs        | 876 +------------------------------------------
  src/notify/native.rs | 869 ++++++++++++++++++++++++++++++++++++++++++
- src/notify/web.rs    | 195 ++++++++++
- 3 files changed, 1076 insertions(+), 864 deletions(-)
+ src/notify/web.rs    | 192 ++++++++++
+ 3 files changed, 1073 insertions(+), 864 deletions(-)
  create mode 100644 src/notify/native.rs
  create mode 100644 src/notify/web.rs
 
@@ -1779,19 +1779,16 @@ index 0000000..3d70596
 +}
 diff --git a/src/notify/web.rs b/src/notify/web.rs
 new file mode 100644
-index 0000000..a2c5767
+index 0000000..25db620
 --- /dev/null
 +++ b/src/notify/web.rs
-@@ -0,0 +1,195 @@
-+//! Browser notifications: the Web Notifications API the page itself
-+//! offers.
+@@ -0,0 +1,192 @@
++//! Browser notifications: the Web Notifications API.
 +//!
-+//! The permission is the browser's own question, asked lazily by the
-+//! first notification the settings allow, the same moment the desktop
-+//! asks its portal, and a click lands on the same `notification_opens`
-+//! queue the desktop's dbus activation feeds, so the app opens the
-+//! chat at the message with no platform code of its own. Notifications
-+//! show only while the page runs: nothing arrives while it is closed.
++//! A click lands on the same `notification_opens` queue the desktop's
++//! dbus activation feeds, so the app opens the chat at the message
++//! with no platform code of its own. Notifications show only while
++//! the page runs.
 +
 +use std::path::PathBuf;
 +use std::sync::{Arc, Mutex};
