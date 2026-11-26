@@ -29,7 +29,7 @@ impl DurableObject for PushCompanion {
 
     async fn fetch(&self, req: Request) -> Result<Response> {
         match req.path().as_str() {
-            "/ws/relay" => self.relay(req),
+            "/ws/relay" => self.relay(&req),
             "/ws/presence" => self.presence(),
             _ => Response::error("not found", 404),
         }
@@ -63,8 +63,8 @@ impl DurableObject for PushCompanion {
 }
 
 impl PushCompanion {
-    fn relay(&self, req: Request) -> Result<Response> {
-        let Some(target) = relay_target(&req) else {
+    fn relay(&self, req: &Request) -> Result<Response> {
+        let Some(target) = relay_target(req) else {
             return Response::error("the relay only opens WhatsApp endpoints", 403);
         };
         let Some(slot) = relay::SessionSlot::take(&self.sessions) else {

@@ -48,6 +48,10 @@ impl Drop for SessionSlot {
 }
 
 pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
+    enum Side {
+        Browser,
+        Whatsapp,
+    }
     let whatsapp = match dial(&target).await {
         Ok(whatsapp) => whatsapp,
         Err(error) => {
@@ -65,10 +69,6 @@ pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
         return;
     }
 
-    enum Side {
-        Browser,
-        Whatsapp,
-    }
     let browser_events = browser.events();
     let whatsapp_events = whatsapp.events();
     let mut pump = match (browser_events, whatsapp_events) {
