@@ -35,8 +35,7 @@ jobs:
           echo "::add-mask::$TOKEN"
           FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
           git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
-          git init source
-          git -C source remote add origin "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git"
+          git clone --depth=1 "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
           git -C source fetch --depth=1 origin "$FORGEJO_REF"
           git -C source checkout --detach FETCH_HEAD
 
@@ -121,8 +120,7 @@ jobs:
           echo "::add-mask::$TOKEN"
           FORGEJO_HOST=$(echo "$FORGEJO_SERVER_URL" | sed 's|^https\?://||')
           git config --global url."https://oauth2:${TOKEN}@${FORGEJO_HOST}".insteadOf "https://${FORGEJO_HOST}"
-          git init source
-          git -C source remote add origin "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git"
+          git clone --depth=1 "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git" source
           git -C source fetch --depth=1 origin "$FORGEJO_REF"
           git -C source checkout --detach FETCH_HEAD
 
