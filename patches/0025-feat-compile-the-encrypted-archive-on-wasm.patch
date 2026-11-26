@@ -1,4 +1,4 @@
-From ef8c0d11c87f2255c51f0c80539f63f20ba2147d Mon Sep 17 00:00:00 2001
+From 07fa88ce2cbc2eb8f4447a0102ef9ca24708eb40 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <moonlighthowling666@duck.com>
 Date: Mon, 23 Nov 2026 19:42:37 +0000
 Subject: [PATCH] feat: compile the encrypted archive on wasm
@@ -18,18 +18,19 @@ the history it protects is written. The SQLCipher unlock itself, the
 hex key literal, the cipher-version check and the page read, is shared
 by both halves.
 ---
- Cargo.toml                       |   5 +
- src/archive/chat_export.rs       |   8 +
- src/archive/encryption.rs        | 580 ++-----------------------------
+ Cargo.toml                       |  14 +
+ src/archive.rs                   |   9 +
+ src/archive/chat_export.rs       |   9 +
+ src/archive/encryption.rs        | 578 +------------------------------
  src/archive/encryption/native.rs | 572 ++++++++++++++++++++++++++++++
- src/archive/encryption/web.rs    | 124 +++++++
+ src/archive/encryption/web.rs    | 182 ++++++++++
  src/lib.rs                       |  11 -
- 6 files changed, 729 insertions(+), 571 deletions(-)
+ 7 files changed, 804 insertions(+), 571 deletions(-)
  create mode 100644 src/archive/encryption/native.rs
  create mode 100644 src/archive/encryption/web.rs
 
 diff --git a/Cargo.toml b/Cargo.toml
-index c7d7beb..d36f557 100644
+index c7d7beb..f0cf6bc 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -255,6 +255,11 @@ sqlite-wasm-vfs = { version = "0.3", features = ["sahpool"] }
@@ -44,11 +45,52 @@ index c7d7beb..d36f557 100644
  wasm-bindgen-futures = "0.4"
  async-trait = "0.1"
  web-sys = { version = "0.3", features = [
+@@ -279,6 +284,15 @@ web-sys = { version = "0.3", features = [
+     "NotificationOptions",
+     "NotificationPermission",
+     "Storage",
++    # The archive's key custody: one OPFS file (workers have no localStorage).
++    "StorageManager",
++    "WorkerNavigator",
++    "File",
++    "FileSystemDirectoryHandle",
++    "FileSystemFileHandle",
++    "FileSystemGetFileOptions",
++    "FileSystemCreateWritableOptions",
++    "FileSystemWritableFileStream",
+     "AudioContext",
+     "AudioBuffer",
+     "AudioParam",
+diff --git a/src/archive.rs b/src/archive.rs
+index 961c39d..f045126 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -490,11 +490,20 @@ const LINK_PREVIEWS_DISABLED_AT: &str = "link_previews_disabled_at";
+ impl Archive {
+     /// Unlocks the on-disk archive with its OS keyring key, migrating plaintext
+     /// archives before their first encrypted use. Never falls back to plaintext.
++    #[cfg(not(target_family = "wasm"))]
+     pub fn open(path: &Path) -> anyhow::Result<Self> {
+         let key = encryption::key_for(path)?;
+         Self::open_with_key(path, &key)
+     }
+ 
++    /// Wasm twin: the browser's key store is an OPFS file behind async calls,
++    /// so the key resolves before the sync open.
++    #[cfg(target_family = "wasm")]
++    pub async fn open(path: &Path) -> anyhow::Result<Self> {
++        let key = encryption::key_for(path).await?;
++        Self::open_with_key(path, &key)
++    }
++
+     fn open_with_key(path: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
+         Ok(Self::prepare(encryption::open(path, key)?)?)
+     }
 diff --git a/src/archive/chat_export.rs b/src/archive/chat_export.rs
-index 12eacef..ed85be0 100644
+index 12eacef..06af311 100644
 --- a/src/archive/chat_export.rs
 +++ b/src/archive/chat_export.rs
-@@ -12,8 +12,10 @@ use super::Archive;
+@@ -12,10 +12,13 @@ use super::Archive;
  pub use crate::archive_types::Counts;
  use crate::model::Content;
  
@@ -58,8 +100,11 @@ index 12eacef..ed85be0 100644
 +#[cfg_attr(target_family = "wasm", allow(dead_code))]
  impl Archive {
      /// A separate, verified SQLCipher reader. No migrations or new archive may be created.
++    #[cfg(not(target_family = "wasm"))]
      pub(crate) fn export_reader(path: &Path) -> Result<Self> {
-@@ -178,6 +180,7 @@ impl Archive {
+         ensure!(path.is_file(), "The archive is unavailable");
+         let key = super::encryption::key_for(path)?;
+@@ -178,6 +181,7 @@ impl Archive {
  }
  
  /// Stops export work when the account-owned cancellation flag has been set.
@@ -67,7 +112,7 @@ index 12eacef..ed85be0 100644
  pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
      if cancelled.load(Ordering::Acquire) {
          bail!("Export cancelled");
-@@ -187,6 +190,7 @@ pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+@@ -187,6 +191,7 @@ pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
  
  /// Copies in bounded chunks, checking cancellation before every read.
  /// Read and write failures propagate so temporary output cannot be published as complete.
@@ -75,7 +120,7 @@ index 12eacef..ed85be0 100644
  fn copy_cancelled(
      input: &mut impl Read,
      output: &mut impl Write,
-@@ -204,12 +208,14 @@ fn copy_cancelled(
+@@ -204,12 +209,14 @@ fn copy_cancelled(
  }
  
  /// Keeps transcript headers on one line while leaving message bodies untouched.
@@ -90,7 +135,7 @@ index 12eacef..ed85be0 100644
  fn safe_name(name: &str) -> String {
      let name: String = name
          .chars()
-@@ -231,6 +237,7 @@ fn safe_name(name: &str) -> String {
+@@ -231,6 +238,7 @@ fn safe_name(name: &str) -> String {
  }
  
  /// Formats saved message content as readable text without exposing raw protocol fields.
@@ -98,7 +143,7 @@ index 12eacef..ed85be0 100644
  fn readable(content: &Content) -> String {
      match content {
          Content::Document {
-@@ -286,6 +293,7 @@ fn readable(content: &Content) -> String {
+@@ -286,6 +294,7 @@ fn readable(content: &Content) -> String {
  
  /// Lists saved attachment slots and display names, including motion clips and carousel images.
  /// Missing paths remain in the list so the transcript can report unavailable files.
@@ -107,10 +152,10 @@ index 12eacef..ed85be0 100644
      let mut files = Vec::new();
      if let Some(media) = content.media() {
 diff --git a/src/archive/encryption.rs b/src/archive/encryption.rs
-index 44f1f7a..871601f 100644
+index 44f1f7a..19241d8 100644
 --- a/src/archive/encryption.rs
 +++ b/src/archive/encryption.rs
-@@ -1,231 +1,28 @@
+@@ -1,231 +1,26 @@
 -//! SQLCipher archive storage and automatic OS-keyring unlock.
 +//! SQLCipher archive storage: the keying both targets share, with the
 +//! key's custody split per target. The desktop keeps the OS keyring and
@@ -245,9 +290,7 @@ index 44f1f7a..871601f 100644
 -    }
 -}
 +#[cfg(target_family = "wasm")]
-+pub use web::{
-+    archive_key_identity, copy_archive_key, forget_archive_key, key_for, open, read_only,
-+};
++pub use web::{archive_key_identity, copy_archive_key, forget_archive_key, key_for, open};
  
 -/// The keyring identity of the archive at `path`, while its folder exists.
 -pub fn archive_key_identity(path: &Path) -> Result<String> {
@@ -362,7 +405,7 @@ index 44f1f7a..871601f 100644
  
  fn key_literal(key: &[u8; 32]) -> Zeroizing<String> {
      use std::fmt::Write;
-@@ -242,14 +39,6 @@ fn keyed(path: &Path, key: &[u8; 32]) -> Result<Connection> {
+@@ -242,14 +37,6 @@ fn keyed(path: &Path, key: &[u8; 32]) -> Result<Connection> {
      unlock(Connection::open(path)?, key)
  }
  
@@ -377,7 +420,7 @@ index 44f1f7a..871601f 100644
  /// Applies the supplied SQLCipher key and verifies a page before allowing archive access.
  fn unlock(connection: Connection, key: &[u8; 32]) -> Result<Connection> {
      connection.pragma_update(None, "key", &*key_literal(key))?;
-@@ -269,332 +58,3 @@ fn unlock(connection: Connection, key: &[u8; 32]) -> Result<Connection> {
+@@ -269,332 +56,3 @@ fn unlock(connection: Connection, key: &[u8; 32]) -> Result<Connection> {
      connection.pragma_update(None, "temp_store", "MEMORY")?;
      Ok(connection)
  }
@@ -1290,63 +1333,67 @@ index 0000000..13affe0
 +}
 diff --git a/src/archive/encryption/web.rs b/src/archive/encryption/web.rs
 new file mode 100644
-index 0000000..67fb51c
+index 0000000..28daffd
 --- /dev/null
 +++ b/src/archive/encryption/web.rs
-@@ -0,0 +1,124 @@
-+//! Browser half of the archive's key custody: `localStorage`, with the
+@@ -0,0 +1,182 @@
++//! Browser half of the archive's key custody: one OPFS file, with the
 +//! desktop keyring's create-then-verify discipline.
 +//!
-+//! No OS keyring and no plaintext archive to migrate here: every
-+//! archive this origin creates starts keyed by a random 32-byte key,
-+//! stored base64 under an identity derived from the archive's file
-+//! name. The key never leaves the origin; the settings twin uses the
-+//! same store.
++//! No OS keyring and no plaintext archive to migrate here: every archive
++//! this origin creates starts keyed by a random 32-byte key, stored base64
++//! under an identity derived from the archive's file name. The archive
++//! opens in a worker (the sahpool needs one), and workers have no
++//! localStorage, so the keys live in one OPFS file the origin scopes.
 +
++use std::collections::BTreeMap;
 +use std::path::Path;
 +
 +use anyhow::{Context, Result, ensure};
 +use rusqlite::{Connection, OpenFlags};
 +use sha2::{Digest, Sha256};
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen_futures::JsFuture;
 +use zeroize::Zeroizing;
 +
++/// The OPFS file every archive key of this origin lives in: a JSON map
++/// from key identity to base64 key.
++const KEYS_FILE: &str = "zapfast-archive-keys";
++
 +/// Reads the archive's key for this origin, creating and storing it on
-+/// first use. The browser has no keyring to lock and no plaintext
-+/// archive to adopt, so a missing key is always a fresh archive's.
-+pub fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-+    let entry = format!("zapfast:{}", archive_key_identity(path)?);
-+    let storage = window_storage()?;
-+    match storage.get_item(&entry).map_err(|_| unavailable()) {
-+        Ok(Some(secret)) => {
-+            let stored = decode(&secret)?;
-+            ensure!(
-+                stored.len() == 32,
-+                "The archive key in the browser storage is invalid"
-+            );
-+            let mut key = Zeroizing::new([0; 32]);
-+            key.copy_from_slice(&stored);
-+            Ok(key)
-+        }
-+        _ => {
-+            let mut key = Zeroizing::new([0; 32]);
-+            getrandom::fill(key.as_mut()).context("Could not generate an archive key")?;
-+            storage
-+                .set_item(&entry, &encode(key.as_ref()))
-+                .map_err(|_| unavailable())
-+                .context("Could not save the archive key in the browser storage")?;
-+            // Read back before touching the only copy of the message history.
-+            let saved = storage.get_item(&entry).map_err(|_| unavailable())?;
-+            ensure!(
-+                saved
-+                    .as_deref()
-+                    .and_then(|saved| decode(saved).ok())
-+                    .as_deref()
-+                    == Some(&*key),
-+                "The browser storage did not retain the archive key"
-+            );
-+            Ok(key)
-+        }
++/// first use. The browser has no keyring to lock and no plaintext archive
++/// to adopt, so a missing key is always a fresh archive's.
++pub async fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
++    let entry = archive_key_identity(path)?;
++    let keys = read_keys().await?;
++    if let Some(secret) = keys.get(&entry) {
++        let stored = decode(secret)?;
++        ensure!(
++            stored.len() == 32,
++            "The archive key in the browser storage is invalid"
++        );
++        let mut key = Zeroizing::new([0; 32]);
++        key.copy_from_slice(&stored);
++        return Ok(key);
 +    }
++    let mut key = Zeroizing::new([0; 32]);
++    getrandom::fill(key.as_mut()).context("Could not generate an archive key")?;
++    let mut keys = keys;
++    keys.insert(entry.clone(), encode(key.as_ref()));
++    write_keys(&keys)
++        .await
++        .context("Could not save the archive key in the browser storage")?;
++    // Read back before touching the only copy of the message history.
++    let saved = read_keys().await?;
++    ensure!(
++        saved
++            .get(&entry)
++            .and_then(|saved| decode(saved).ok())
++            .as_deref()
++            == Some(&*key),
++        "The browser storage did not retain the archive key"
++    );
++    Ok(key)
 +}
 +
 +/// A no-op: the browser keeps one archive under one name, and its key
@@ -1355,13 +1402,11 @@ index 0000000..67fb51c
 +    Ok(())
 +}
 +
-+/// Deletes the stored key of an archive that is gone for good, such as a
-+/// removed account's. Never call it while the archive exists.
-+pub fn forget_archive_key(identity: &str) -> Result<()> {
-+    window_storage()?
-+        .remove_item(&format!("zapfast:{identity}"))
-+        .map_err(|_| unavailable())
-+        .context("Could not delete the archive key from the browser storage")
++/// Unwired on the web twin: the page's caller no-ops on wasm, and the
++/// OPFS key store has no sync path to delete an entry from. An orphaned
++/// entry protects nothing once its archive is gone.
++pub fn forget_archive_key(_identity: &str) -> Result<()> {
++    Ok(())
 +}
 +
 +/// The key identity of the archive at `path`, for the storage entry that
@@ -1389,6 +1434,7 @@ index 0000000..67fb51c
 +}
 +
 +/// Opens an existing archive for an export without creating any data.
++#[cfg_attr(target_family = "wasm", allow(dead_code))]
 +pub fn read_only(path: &Path, key: &[u8; 32]) -> Result<Connection> {
 +    super::unlock(
 +        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
@@ -1396,14 +1442,69 @@ index 0000000..67fb51c
 +    )
 +}
 +
-+fn window_storage() -> Result<web_sys::Storage> {
-+    web_sys::window()
-+        .and_then(|window| window.local_storage().ok().flatten())
-+        .context("The browser's localStorage is unavailable")
++/// Every stored key, or an empty map on a first run.
++async fn read_keys() -> Result<BTreeMap<String, String>> {
++    let text = read_file().await?;
++    if text.is_empty() {
++        return Ok(BTreeMap::new());
++    }
++    serde_json::from_str(&text).context("The archive key store is unreadable")
 +}
 +
-+fn unavailable() -> anyhow::Error {
-+    anyhow::anyhow!("The browser's localStorage could not be used")
++async fn write_keys(keys: &BTreeMap<String, String>) -> Result<()> {
++    let text = serde_json::to_string(keys).context("Could not encode the archive key store")?;
++    write_file(&text).await
++}
++
++async fn read_file() -> Result<String> {
++    let handle = keys_handle().await?;
++    let blob = JsFuture::from(handle.get_file()).await.map_err(js_error)?;
++    let blob: web_sys::Blob = blob.unchecked_into();
++    let text = JsFuture::from(blob.text()).await.map_err(js_error)?;
++    text.as_string()
++        .context("The archive key store did not answer text")
++}
++
++async fn write_file(text: &str) -> Result<()> {
++    let handle = keys_handle().await?;
++    let options = web_sys::FileSystemCreateWritableOptions::new();
++    options.set_keep_existing_data(false);
++    let stream = JsFuture::from(handle.create_writable_with_options(&options))
++        .await
++        .map_err(js_error)?;
++    let stream: web_sys::FileSystemWritableFileStream = stream.unchecked_into();
++    let buffer = js_sys::Uint8Array::from(text.as_bytes());
++    let write = stream
++        .write_with_buffer_source(buffer.unchecked_ref())
++        .map_err(js_error)?;
++    JsFuture::from(write).await.map_err(js_error)?;
++    JsFuture::from(stream.close()).await.map_err(js_error)?;
++    Ok(())
++}
++
++/// The keys file's handle, created on a first run.
++async fn keys_handle() -> Result<web_sys::FileSystemFileHandle> {
++    let manager = match web_sys::window() {
++        Some(window) => window.navigator().storage(),
++        None => crate::wasm_support::worker_scope()?.navigator().storage(),
++    };
++    let directory = JsFuture::from(manager.get_directory())
++        .await
++        .map_err(js_error)?;
++    let directory: web_sys::FileSystemDirectoryHandle = directory.unchecked_into();
++    let options = web_sys::FileSystemGetFileOptions::new();
++    options.set_create(true);
++    let handle = JsFuture::from(directory.get_file_handle_with_options(KEYS_FILE, &options))
++        .await
++        .map_err(js_error)?;
++    Ok(handle.unchecked_into())
++}
++
++fn js_error(value: wasm_bindgen::JsValue) -> anyhow::Error {
++    let text = js_sys::JSON::stringify(&value)
++        .map(String::from)
++        .unwrap_or_else(|_| format!("{value:?}"));
++    anyhow::anyhow!("the OPFS key store answered: {text}")
 +}
 +
 +fn decode(secret: &str) -> Result<Vec<u8>> {

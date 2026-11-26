@@ -1,4 +1,4 @@
-From a016ade1bd65ad914d43ef0f9ac947dc099829e1 Mon Sep 17 00:00:00 2001
+From db5d8096ba676a5186e84ff5c83522159edfe388 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Thu, 26 Nov 2026 16:01:58 +0000
 Subject: [PATCH] feat: carry WhatsApp traffic over the worker
@@ -18,7 +18,7 @@ the browser.
  3 files changed, 163 insertions(+), 93 deletions(-)
 
 diff --git a/Cargo.toml b/Cargo.toml
-index d36f557..345ee47 100644
+index f0cf6bc..017e189 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -280,6 +280,10 @@ web-sys = { version = "0.3", features = [
@@ -129,7 +129,7 @@ index f239ccb..e45cf24 100644
          std::mem::forget(on_close);
          std::mem::forget(on_error);
 diff --git a/src/wasm_support.rs b/src/wasm_support.rs
-index 8f09bf6..6486262 100644
+index 8f09bf6..ad5a3df 100644
 --- a/src/wasm_support.rs
 +++ b/src/wasm_support.rs
 @@ -1,17 +1,10 @@
@@ -408,7 +408,7 @@ index 8f09bf6..6486262 100644
 +
 +/// Worker scope for fetch and location; web-sys keeps inherited members
 +/// on the parent interface.
-+fn worker_scope() -> Result<web_sys::WorkerGlobalScope, anyhow::Error> {
++pub(crate) fn worker_scope() -> Result<web_sys::WorkerGlobalScope, anyhow::Error> {
 +    let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global()
 +        .dyn_into()
 +        .map_err(|_| anyhow::anyhow!("the backend runs in neither a window nor a worker"))?;

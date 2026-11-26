@@ -1,4 +1,4 @@
-From 0c19361b9c05bb002d3279b93f8d3634351ef2b6 Mon Sep 17 00:00:00 2001
+From b4c063fc9767b012ad754b58e83e1316d90d29e5 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <moonlighthowling666@duck.com>
 Date: Tue, 24 Nov 2026 02:37:12 +0000
 Subject: [PATCH] feat: run the messaging loop in the browser
@@ -13,8 +13,8 @@ pins, or contact writes; group receipts land with the second pass.
 ---
  src/backend.rs           |    2 +-
  src/backend/read_sync.rs |    2 +-
- src/backend_web.rs       | 1527 +++++++++++++++++++++++++++++++++++---
- 3 files changed, 1443 insertions(+), 88 deletions(-)
+ src/backend_web.rs       | 1532 +++++++++++++++++++++++++++++++++++---
+ 3 files changed, 1447 insertions(+), 89 deletions(-)
 
 diff --git a/src/backend.rs b/src/backend.rs
 index 0838014..dc065af 100644
@@ -43,7 +43,7 @@ index 5c8a96a..a717339 100644
      in_flight: Option<(ChatId, i64, bool)>,
      retry_at: Option<Instant>,
 diff --git a/src/backend_web.rs b/src/backend_web.rs
-index 8af0a8d..43e5c03 100644
+index 8af0a8d..b0451a3 100644
 --- a/src/backend_web.rs
 +++ b/src/backend_web.rs
 @@ -1,41 +1,36 @@
@@ -149,16 +149,25 @@ index 8af0a8d..43e5c03 100644
          let (event_tx, event_rx) = std::sync::mpsc::channel();
          let (startup, started) = tokio::sync::oneshot::channel();
          let shutdown_waker = waker.clone();
-@@ -89,7 +78,7 @@ impl Backend {
+@@ -89,12 +78,15 @@ impl Backend {
              if started.await.is_err() {
                  return;
              }
 -            run(dirs, event_tx, &mut command_rx, shutdown_waker).await;
 +            run(dirs, event_tx, command_rx, shutdown_waker).await;
          });
++        // Nothing on the page spends the in-place permit (the worker twin's
++        // host spends its own), so the loop starts now.
++        let _ = startup.send(());
          Self {
              commands: command_tx,
-@@ -117,20 +106,18 @@ impl Backend {
+             events: event_rx,
+-            startup: Some(startup),
++            startup: None,
+             offline: false,
+         }
+     }
+@@ -117,20 +109,18 @@ impl Backend {
          self.offline
      }
  
@@ -183,7 +192,7 @@ index 8af0a8d..43e5c03 100644
      pub fn take_startup(&mut self) -> Option<tokio::sync::oneshot::Sender<()>> {
          self.startup.take()
      }
-@@ -143,9 +130,8 @@ impl Backend {
+@@ -143,9 +133,8 @@ impl Backend {
          let _ = self.commands.send(Command::Shutdown);
      }
  
@@ -195,7 +204,7 @@ index 8af0a8d..43e5c03 100644
      pub fn wait_for_shutdown(&mut self, _deadline: Instant) -> bool {
          true
      }
-@@ -194,16 +180,14 @@ impl Backend {
+@@ -194,16 +183,14 @@ impl Backend {
      }
  }
  
@@ -215,7 +224,7 @@ index 8af0a8d..43e5c03 100644
      let options = web_sys::WorkerOptions::new();
      options.set_type(web_sys::WorkerType::Module);
      let worker = web_sys::Worker::new_with_options("worker.js", &options).ok()?;
-@@ -233,6 +217,15 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+@@ -233,6 +220,15 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
                  Command::Reconnect => Some(wire::WireCommand::Reconnect),
                  Command::Unlink => Some(wire::WireCommand::Unlink),
                  Command::Shutdown => Some(wire::WireCommand::Shutdown),
@@ -231,7 +240,7 @@ index 8af0a8d..43e5c03 100644
                  _ => None,
              };
              if let Some(wire) = wire
-@@ -247,7 +240,7 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+@@ -247,7 +243,7 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
      Some(Backend::bridge(command_tx, event_rx))
  }
  
@@ -240,7 +249,7 @@ index 8af0a8d..43e5c03 100644
  pub fn forced_main_thread() -> bool {
      web_sys::window()
          .and_then(|window| window.location().search().ok())
-@@ -255,8 +248,7 @@ pub fn forced_main_thread() -> bool {
+@@ -255,8 +251,7 @@ pub fn forced_main_thread() -> bool {
          .unwrap_or(false)
  }
  
@@ -250,7 +259,7 @@ index 8af0a8d..43e5c03 100644
  fn worker_constructor(window: &web_sys::Window) -> bool {
      let global: wasm_bindgen::JsValue = window.into();
      js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("Worker"))
-@@ -264,10 +256,964 @@ fn worker_constructor(window: &web_sys::Window) -> bool {
+@@ -264,10 +259,964 @@ fn worker_constructor(window: &web_sys::Window) -> bool {
          .unwrap_or(false)
  }
  
@@ -1216,7 +1225,7 @@ index 8af0a8d..43e5c03 100644
      waker: Waker,
  ) {
      let status = |status: LinkStatus, events: &std::sync::mpsc::Sender<Event>, waker: &Waker| {
-@@ -275,14 +1221,10 @@ async fn run(
+@@ -275,14 +1224,10 @@ async fn run(
          waker.wake();
      };
  
@@ -1235,7 +1244,7 @@ index 8af0a8d..43e5c03 100644
      static SAHPOOL: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
      SAHPOOL
          .get_or_init(|| async {
-@@ -299,8 +1241,7 @@ async fn run(
+@@ -299,8 +1244,7 @@ async fn run(
              }
          })
          .await;
@@ -1245,7 +1254,7 @@ index 8af0a8d..43e5c03 100644
      let session_db = dirs
          .session_db()
          .file_name()
-@@ -348,14 +1289,51 @@ async fn run(
+@@ -348,14 +1292,51 @@ async fn run(
      let handle = bot.spawn();
      status(LinkStatus::Connecting, &events, &waker);
  
@@ -1257,7 +1266,7 @@ index 8af0a8d..43e5c03 100644
 +        .file_name()
 +        .map(|name| name.to_string_lossy().into_owned())
 +        .unwrap_or_else(|| "archive.db".to_owned());
-+    let archive = match crate::archive::Archive::open(std::path::Path::new(&archive_db)) {
++    let archive = match crate::archive::Archive::open(std::path::Path::new(&archive_db)).await {
 +        Ok(archive) => archive,
 +        Err(error) => {
 +            status(
@@ -1299,7 +1308,7 @@ index 8af0a8d..43e5c03 100644
                          let qr = format!(
                              "{}{}",
                              whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX,
-@@ -371,8 +1349,17 @@ async fn run(
+@@ -371,8 +1352,17 @@ async fn run(
                              &waker,
                          );
                      }
@@ -1317,7 +1326,7 @@ index 8af0a8d..43e5c03 100644
                      }
                      whatsapp_rust::types::events::Event::Disconnected(reason) => {
                          status(
-@@ -381,10 +1368,21 @@ async fn run(
+@@ -381,10 +1371,21 @@ async fn run(
                              &waker,
                          );
                      }
@@ -1340,7 +1349,7 @@ index 8af0a8d..43e5c03 100644
                  match command {
                      Some(Command::Shutdown) | None => {
                          let _ = handle.shutdown().await;
-@@ -395,11 +1393,29 @@ async fn run(
+@@ -395,11 +1396,29 @@ async fn run(
                          handle.client().reconnect().await;
                      }
                      Some(Command::Unlink) => {
@@ -1373,7 +1382,7 @@ index 8af0a8d..43e5c03 100644
                      _ => {}
                  }
              }
-@@ -408,10 +1424,8 @@ async fn run(
+@@ -408,10 +1427,8 @@ async fn run(
  }
  
  impl Backend {
@@ -1386,7 +1395,7 @@ index 8af0a8d..43e5c03 100644
      pub fn bridge(
          commands: tokio::sync::mpsc::UnboundedSender<Command>,
          events: std::sync::mpsc::Receiver<Event>,
-@@ -426,24 +1440,122 @@ impl Backend {
+@@ -426,24 +1443,122 @@ impl Backend {
  }
  
  pub mod wire {
@@ -1519,7 +1528,7 @@ index 8af0a8d..43e5c03 100644
      }
  
      #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-@@ -523,6 +1635,54 @@ pub mod wire {
+@@ -523,6 +1638,54 @@ pub mod wire {
                  Event::Link(state) => Some(Self::Link {
                      state: state.into(),
                  }),
@@ -1574,7 +1583,7 @@ index 8af0a8d..43e5c03 100644
                  _ => None,
              }
          }
-@@ -530,6 +1690,42 @@ pub mod wire {
+@@ -530,6 +1693,42 @@ pub mod wire {
          pub fn into_event(self) -> Event {
              match self {
                  Self::Link { state } => Event::Link(state.into()),
@@ -1617,7 +1626,7 @@ index 8af0a8d..43e5c03 100644
              }
          }
      }
-@@ -540,5 +1736,164 @@ pub mod wire {
+@@ -540,5 +1739,164 @@ pub mod wire {
          Reconnect,
          Unlink,
          Shutdown,
