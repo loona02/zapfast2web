@@ -1,4 +1,4 @@
-From db5d8096ba676a5186e84ff5c83522159edfe388 Mon Sep 17 00:00:00 2001
+From 5d5bdc864bed14c6f11b83f5ae975285ef40a81a Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Thu, 26 Nov 2026 16:01:58 +0000
 Subject: [PATCH] feat: carry WhatsApp traffic over the worker
@@ -13,9 +13,9 @@ bytes and metadata the worker cannot help seeing; the keys stay in
 the browser.
 ---
  Cargo.toml           |   4 +
- src/transport/web.rs |  47 ++++++----
+ src/transport/web.rs |  81 +++++++++++------
  src/wasm_support.rs  | 205 +++++++++++++++++++++++++++----------------
- 3 files changed, 163 insertions(+), 93 deletions(-)
+ 3 files changed, 187 insertions(+), 103 deletions(-)
 
 diff --git a/Cargo.toml b/Cargo.toml
 index f0cf6bc..017e189 100644
@@ -33,7 +33,7 @@ index f0cf6bc..017e189 100644
      "NotificationOptions",
      "NotificationPermission",
 diff --git a/src/transport/web.rs b/src/transport/web.rs
-index f239ccb..e45cf24 100644
+index f239ccb..4de2d35 100644
 --- a/src/transport/web.rs
 +++ b/src/transport/web.rs
 @@ -1,12 +1,8 @@
@@ -62,14 +62,15 @@ index f239ccb..e45cf24 100644
  pub struct WebTransportFactory;
  
  impl WebTransportFactory {
-@@ -41,32 +37,48 @@ impl TransportFactory for WebTransportFactory {
+@@ -41,39 +37,70 @@ impl TransportFactory for WebTransportFactory {
          let (sink, events) = async_channel::unbounded();
          let mut last = String::new();
          for url in WHATSAPP_WEB_WS_URLS {
 -            let url = format!("{url}?ed=25519");
+-            match WebTransport::dial(&url, sink.clone()) {
 +            let target = format!("{url}?ed=25519");
 +            let url = relay_url(&target)?;
-             match WebTransport::dial(&url, sink.clone()) {
++            match WebTransport::dial(&url, sink.clone()).await {
                  Ok(transport) => {
                      let _ = sink.try_send(TransportEvent::Connected);
                      return Ok((Arc::new(transport), events));
@@ -113,21 +114,65 @@ index f239ccb..e45cf24 100644
 -    /// Opens the socket and wires its events into the channel. The
 -    /// callbacks stay alive for the socket's lifetime: the browser holds
 -    /// the JS functions, and each keeps its Rust closure alive with it.
-+    /// Wires the socket's events into the channel; the closures are
-+    /// forgotten into the socket below.
-     fn dial(
+-    fn dial(
++    /// Opens the socket and wires its events into the channel; a dial only
++    /// returns once the socket is open. The closures are forgotten into
++    /// the socket below.
++    async fn dial(
          url: &str,
          sink: async_channel::Sender<TransportEvent>,
-@@ -109,8 +121,7 @@ impl WebTransport {
+     ) -> Result<Self, wasm_bindgen::JsValue> {
+         let socket = WebSocket::new(url)?;
+         socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
+ 
++        // The constructor only refuses an unparseable URL, so a returned
++        // dial is still pending: the open race decides the dial's verdict.
++        let (opened_tx, opened_rx) = async_channel::bounded::<bool>(1);
++        let open_tx = opened_tx.clone();
++        let on_open =
++            wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_event| {
++                let _ = open_tx.try_send(true);
++            });
++        let fail_tx = opened_tx;
++        let on_error =
++            wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_event| {
++                let _ = fail_tx.try_send(false);
++            });
++
+         let data_sink = sink.clone();
+         let on_message = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+             move |event: web_sys::MessageEvent| {
+@@ -98,22 +125,20 @@ impl WebTransport {
+                 ));
+             },
+         );
+-        let error_sink = sink.clone();
+-        let on_error = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ErrorEvent)>::new(
+-            move |_event: web_sys::ErrorEvent| {
+-                let _ = error_sink.try_send(TransportEvent::Disconnected(
+-                    DisconnectReason::ReadError("the WebSocket failed".to_string()),
+-                ));
+-            },
+-        );
++        // A failed open answers the dial; the close that always follows an
++        // error owns the only Disconnected.
++        socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
          socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
          socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
          socket.set_onerror(Some(on_error.as_ref().unchecked_ref()));
 -        // The socket now owns the JS-side handlers; forgetting the Rust
 -        // closures leaks nothing beyond them, one allocation per socket.
 +        // Handlers live with the socket; the closures leak with it.
++        std::mem::forget(on_open);
          std::mem::forget(on_message);
          std::mem::forget(on_close);
          std::mem::forget(on_error);
++        if !opened_rx.recv().await.unwrap_or(false) {
++            return Err(wasm_bindgen::JsValue::from("the WebSocket did not open"));
++        }
+         Ok(Self { socket, sink })
+     }
+ }
 diff --git a/src/wasm_support.rs b/src/wasm_support.rs
 index 8f09bf6..ad5a3df 100644
 --- a/src/wasm_support.rs
