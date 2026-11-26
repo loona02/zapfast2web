@@ -35,30 +35,32 @@ fi
 
 cd "$root/web"
 cargo build --profile "$profile" --target wasm32-unknown-unknown
-wasm-bindgen --target web --out-dir "$outdir" "target/wasm32-unknown-unknown/$profile/zapfast_web.wasm"
+wasmdir=target/wasm32-unknown-unknown/release
+[ "$profile" = dev ] && wasmdir=target/wasm32-unknown-unknown/debug
+wasm-bindgen --target web --out-dir "$outdir" "$wasmdir/zapfast_web.wasm"
 
 if [ "$outdir" = "pkg" ]; then
   cp "$outdir/zapfast_web.js" "$outdir/zapfast.js"
   cp "$outdir/zapfast_web_bg.wasm" "$outdir/zapfast_bg.wasm"
   cp "$outdir/zapfast_web.d.ts" "$outdir/zapfast.d.ts"
-fi
 
-cap=$((25 * 1024 * 1024))
-for wasm in "$outdir"/zapfast_web_bg.wasm "$outdir"/zapfast_bg.wasm; do
-  [ -f "$wasm" ] || continue
-  if command -v wasm-opt >/dev/null 2>&1; then
-    tmp="$wasm.opt"
-    if wasm-opt "$wasm" -Oz --strip-debug --strip-producers -o "$tmp" 2>/dev/null; then
-      mv "$tmp" "$wasm"
-    else
-      rm -f "$tmp"
+  cap=$((25 * 1024 * 1024))
+  for wasm in "$outdir"/zapfast_web_bg.wasm "$outdir"/zapfast_bg.wasm; do
+    [ -f "$wasm" ] || continue
+    if command -v wasm-opt >/dev/null 2>&1; then
+      tmp="$wasm.opt"
+      if wasm-opt "$wasm" -Oz --strip-debug --strip-producers -o "$tmp" 2>/dev/null; then
+        mv "$tmp" "$wasm"
+      else
+        rm -f "$tmp"
+      fi
     fi
-  fi
-  size=$(stat -c %s "$wasm")
-  if [ "$size" -ge "$cap" ]; then
-    echo "$wasm is $size bytes, over the 25 MiB asset cap" >&2
-    exit 1
-  fi
-done
+    size=$(stat -c %s "$wasm")
+    if [ "$size" -ge "$cap" ]; then
+      echo "$wasm is $size bytes, over the 25 MiB asset cap" >&2
+      exit 1
+    fi
+  done
+fi
 
 echo "built web/$outdir"
