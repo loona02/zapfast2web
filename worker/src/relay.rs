@@ -4,8 +4,8 @@
 
 //! Chat socket relay
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use worker::{Fetch, Method, Request, RequestInit, Result, Url, WebSocket, WebsocketEvent};
@@ -58,7 +58,10 @@ pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
     };
     if let Err(error) = whatsapp.accept() {
         worker::console_warn!("the relay could not accept WhatsApp's socket: {error}");
-        let _ = browser.close(Some(1011), Some("the relay could not accept WhatsApp's socket"));
+        let _ = browser.close(
+            Some(1011),
+            Some("the relay could not accept WhatsApp's socket"),
+        );
         return;
     }
 

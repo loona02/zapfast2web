@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 use worker::{
     durable_object, wasm_bindgen, wasm_bindgen_futures, DurableObject, Env, Request, Response,

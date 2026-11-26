@@ -4,8 +4,8 @@
 
 //! Client's HTTP logic
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use worker::js_sys::Uint8Array;
 use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response, Result};
@@ -37,7 +37,10 @@ pub async fn forward(mut request: Request) -> Result<Response> {
     let decoded: ProxyRequest = match serde_json::from_slice(&envelope) {
         Ok(decoded) => decoded,
         Err(error) => {
-            return error_json(400, &format!("the proxy could not read the request: {error}"))
+            return error_json(
+                400,
+                &format!("the proxy could not read the request: {error}"),
+            )
         }
     };
     let Some(target) = crate::allowlist::whatsapp_target(&decoded.url) else {
@@ -54,7 +57,10 @@ pub async fn forward(mut request: Request) -> Result<Response> {
             let bytes = match STANDARD.decode(body.as_bytes()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    return error_json(400, &format!("the proxy could not decode the body: {error}"))
+                    return error_json(
+                        400,
+                        &format!("the proxy could not decode the body: {error}"),
+                    )
                 }
             };
             if bytes.len() > BODY_CAP {
