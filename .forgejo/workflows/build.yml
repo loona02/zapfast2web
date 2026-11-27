@@ -166,6 +166,13 @@ jobs:
           cd source/worker
           cargo clippy --target wasm32-unknown-unknown --all-targets
 
+      - name: Test the companion's metadata shape
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source/worker/meta
+          cargo test
+
       - name: Build and wrangler dry-run
         run: |
           set -euo pipefail
