@@ -45,6 +45,8 @@ pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
                 },
                 WireCommand::MarkRead { chat, receipts } => Command::MarkRead { chat, receipts },
                 WireCommand::LoadChat { chat, before } => Command::LoadChat { chat, before },
+                WireCommand::SetPinned { chat, pinned } => Command::SetPinned(chat, pinned),
+                WireCommand::SetMuted { chat, until } => Command::SetMuted(chat, until),
                 WireCommand::Download {
                     manual,
                     card,

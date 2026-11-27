@@ -10,8 +10,13 @@ Single-user: you deploy your own worker, nobody else's.
 
 Status: the app links to WhatsApp for real. The worker serves the app
 itself, pairing shows a QR, and text messages, receipts, and history sync
-run in the browser over an encrypted archive. Voice messages and calls stay
-desktop-only for now.
+run in the browser over an encrypted archive. Media downloads stream into
+a memory cache the page draws from, and the browser's file picker sends
+pictures and documents; a reload re-fetches what was shown. The worker
+also hosts the push companion: a second linked device that stays online,
+keeps only message metadata, and pushes it to ntfy while no browser page
+is open. Voice messages and calls stay desktop-only for now, and the
+companion links again through its QR after the worker recycles it.
 
 The repository ships source only; no build output is tracked. The browser
 wasm is built by CI and by the workflows, and a local build needs the steps

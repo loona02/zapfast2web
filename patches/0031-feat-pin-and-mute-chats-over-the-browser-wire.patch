@@ -1,0 +1,131 @@
+From dfc092b7d260e22bd088b5756cc7c202bd987c71 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Fri, 27 Nov 2026 03:59:08 +0000
+Subject: [PATCH] feat: pin and mute chats over the browser wire
+
+The chat list's own two actions reach the loop: the archive keeps
+them, the page redraws the list, and the phone keeps its own.
+---
+ src/backend_web.rs | 85 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index db5daa2..3242eb0 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -236,6 +236,10 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+                 Command::LoadChat { chat, before } => {
+                     Some(wire::WireCommand::LoadChat { chat, before })
+                 }
++                Command::SetPinned(chat, pinned) => {
++                    Some(wire::WireCommand::SetPinned { chat, pinned })
++                }
++                Command::SetMuted(chat, until) => Some(wire::WireCommand::SetMuted { chat, until }),
+                 Command::Download {
+                     manual,
+                     card,
+@@ -1419,6 +1423,73 @@ impl LoopState {
+         self.on_sent(chat, id, None);
+     }
+ 
++    /// Pins or unpins a chat, mirroring the desktop worker's pin: the
++    /// archive keeps the pin, the page redraws the list, and the phone
++    /// keeps its own.
++    fn set_pinned(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        pinned: bool,
++    ) {
++        if let Err(error) = self.archive.set_pinned(&chat, pinned) {
++            log::warn!("could not pin a chat: {error}");
++        }
++        self.emit_chat(&chat);
++        if let Some(jid) = Self::jid_of(&chat) {
++            wasm_bindgen_futures::spawn_local(async move {
++                let result = if pinned {
++                    client.chat_actions().pin_chat(&jid).await
++                } else {
++                    client.chat_actions().unpin_chat(&jid).await
++                };
++                if let Err(error) = result {
++                    log::debug!("pin not sent: {error}");
++                }
++            });
++        }
++    }
++
++    /// Mutes or unmutes a chat, mirroring the desktop worker's mute:
++    /// `Some(0)` is indefinite and `None` unmutes.
++    fn set_muted(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        until: Option<i64>,
++    ) {
++        if let Err(error) = self.archive.set_muted(&chat, until) {
++            log::warn!("could not mute a chat: {error}");
++        }
++        self.emit_chat(&chat);
++        if let Some(jid) = Self::jid_of(&chat) {
++            wasm_bindgen_futures::spawn_local(async move {
++                // A channel also keeps its own mute on the server.
++                if chat.ends_with("@newsletter")
++                    && let Err(error) = client
++                        .newsletter()
++                        .set_admin_mute(&jid, until.is_some())
++                        .await
++                {
++                    log::debug!("channel mute not sent: {error}");
++                }
++                let result = match until {
++                    None => client.chat_actions().unmute_chat(&jid).await,
++                    Some(0) => client.chat_actions().mute_chat(&jid).await,
++                    Some(seconds) => {
++                        client
++                            .chat_actions()
++                            .mute_chat_until(&jid, seconds * 1000)
++                            .await
++                    }
++                };
++                if let Err(error) = result {
++                    log::debug!("mute not sent: {error}");
++                }
++            });
++        }
++    }
++
+     /// Marks a chat read: unread reset, receipts, read-state sync.
+     fn mark_read(
+         &mut self,
+@@ -2207,6 +2278,12 @@ async fn run(
+                     Some(Command::LoadChat { chat, before }) => {
+                         state.send_page(&chat, before);
+                     }
++                    Some(Command::SetPinned(chat, pinned)) => {
++                        state.set_pinned(handle.client(), chat, pinned);
++                    }
++                    Some(Command::SetMuted(chat, until)) => {
++                        state.set_muted(handle.client(), chat, until);
++                    }
+                     Some(Command::Sent { chat, id, error }) => {
+                         state.on_sent(chat, id, error);
+                     }
+@@ -2687,6 +2764,14 @@ pub mod wire {
+             chat: String,
+             before: Option<(i64, String)>,
+         },
++        SetPinned {
++            chat: String,
++            pinned: bool,
++        },
++        SetMuted {
++            chat: String,
++            until: Option<i64>,
++        },
+         Download {
+             manual: bool,
+             card: Option<usize>,
+-- 
+2.47.3
+
