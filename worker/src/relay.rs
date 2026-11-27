@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
+use wasm_bindgen::JsCast as _;
 use worker::{Fetch, Method, Request, RequestInit, Result, Url, WebSocket, WebsocketEvent};
 
 const WHATSAPP_WEB_ORIGIN: &str = "https://web.whatsapp.com";
@@ -90,7 +91,7 @@ pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
         };
         match event {
             Ok(WebsocketEvent::Message(message)) => {
-                let sent = if let Some(bytes) = message.bytes() {
+                let sent = if let Some(bytes) = message_bytes(message.as_ref()).await {
                     to.send_with_bytes(bytes)
                 } else if let Some(text) = message.text() {
                     to.send_with_str(text)
@@ -142,4 +143,20 @@ async fn dial(target: &Url) -> Result<WebSocket> {
     response
         .websocket()
         .ok_or_else(|| worker::Error::RustError("WhatsApp did not answer a WebSocket".into()))
+}
+
+async fn message_bytes(event: &web_sys::MessageEvent) -> Option<Vec<u8>> {
+    let data = event.data();
+    if let Some(view) = wasm_bindgen::JsCast::dyn_ref::<js_sys::Uint8Array>(&data) {
+        return Some(view.to_vec());
+    }
+    if let Some(buffer) = wasm_bindgen::JsCast::dyn_ref::<js_sys::ArrayBuffer>(&data) {
+        return Some(js_sys::Uint8Array::new(buffer).to_vec());
+    }
+    let blob = wasm_bindgen::JsCast::dyn_ref::<web_sys::Blob>(&data)?;
+    let buffer = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
+        .await
+        .ok()?;
+    let buffer = buffer.dyn_into::<js_sys::ArrayBuffer>().ok()?;
+    Some(js_sys::Uint8Array::new(&buffer).to_vec())
 }
