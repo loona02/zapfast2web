@@ -26,7 +26,7 @@ impl Runtime for ObjectRuntime {
     }
 
     fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()>>> {
-        let ms = duration.as_millis().min(u32::MAX as u128) as u32;
+        let ms = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
         Box::pin(async move {
             gloo_timers::future::TimeoutFuture::new(ms).await;
         })
