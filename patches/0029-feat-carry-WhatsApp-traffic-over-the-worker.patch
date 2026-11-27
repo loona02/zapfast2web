@@ -1,4 +1,4 @@
-From 5d5bdc864bed14c6f11b83f5ae975285ef40a81a Mon Sep 17 00:00:00 2001
+From 8db63bc22a8a3201512ca89396de306bf1888f76 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
 Date: Thu, 26 Nov 2026 16:01:58 +0000
 Subject: [PATCH] feat: carry WhatsApp traffic over the worker
@@ -14,8 +14,8 @@ the browser.
 ---
  Cargo.toml           |   4 +
  src/transport/web.rs |  81 +++++++++++------
- src/wasm_support.rs  | 205 +++++++++++++++++++++++++++----------------
- 3 files changed, 187 insertions(+), 103 deletions(-)
+ src/wasm_support.rs  | 204 +++++++++++++++++++++++++++----------------
+ 3 files changed, 186 insertions(+), 103 deletions(-)
 
 diff --git a/Cargo.toml b/Cargo.toml
 index f0cf6bc..017e189 100644
@@ -174,7 +174,7 @@ index f239ccb..4de2d35 100644
      }
  }
 diff --git a/src/wasm_support.rs b/src/wasm_support.rs
-index 8f09bf6..ad5a3df 100644
+index 8f09bf6..12456fa 100644
 --- a/src/wasm_support.rs
 +++ b/src/wasm_support.rs
 @@ -1,17 +1,10 @@
@@ -320,7 +320,7 @@ index 8f09bf6..ad5a3df 100644
  struct Abortable {
      future: Pin<Box<dyn Future<Output = ()> + 'static>>,
      stop: Arc<AtomicBool>,
-@@ -179,45 +159,120 @@ impl Future for Abortable {
+@@ -179,45 +159,119 @@ impl Future for Abortable {
      }
  }
  
@@ -429,7 +429,6 @@ index 8f09bf6..ad5a3df 100644
 +        return window
 +            .location()
 +            .origin()
-+            .map(String::from)
 +            .map_err(|error| anyhow::anyhow!("no origin to proxy through: {error:?}"));
 +    }
 +    // WorkerLocation::origin returns String; Location's returns a promise.
