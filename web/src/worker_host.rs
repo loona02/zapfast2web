@@ -7,8 +7,8 @@
 use std::rc::Rc;
 
 use wasm_bindgen::JsCast as _;
-use zapfast::backend::wire::{WireCommand, WireEvent};
-use zapfast::backend::{Backend, Command, Waker};
+use zapfast::backend::wire::{WireCommand, WireEvent, decode};
+use zapfast::backend::{Backend, Command, PickedFile, Waker};
 use zapfast::paths::AppDirs;
 
 pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
@@ -45,6 +45,56 @@ pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
                 },
                 WireCommand::MarkRead { chat, receipts } => Command::MarkRead { chat, receipts },
                 WireCommand::LoadChat { chat, before } => Command::LoadChat { chat, before },
+                WireCommand::Download {
+                    manual,
+                    card,
+                    chat,
+                    message,
+                } => Command::Download {
+                    manual,
+                    card,
+                    chat,
+                    message,
+                },
+                WireCommand::SendImage {
+                    chat,
+                    width,
+                    height,
+                    rgba,
+                    view_once,
+                    caption,
+                    mentions,
+                } => Command::SendImage {
+                    chat,
+                    width,
+                    height,
+                    rgba: decode(&rgba),
+                    view_once,
+                    caption,
+                    mentions,
+                    quoting: None,
+                },
+                WireCommand::SendFilesBytes {
+                    chat,
+                    files,
+                    view_once,
+                    caption,
+                    mentions,
+                } => Command::SendFilesBytes {
+                    chat,
+                    files: files
+                        .into_iter()
+                        .map(|file| PickedFile {
+                            name: file.name,
+                            mime: file.mime,
+                            bytes: decode(&file.data),
+                        })
+                        .collect(),
+                    view_once,
+                    caption,
+                    mentions,
+                    quoting: None,
+                },
             });
         },
     );

@@ -1,0 +1,1485 @@
+From 5addfea0dbd1d53f6937554afae0da6c8d8a736f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Fri, 27 Nov 2026 03:00:55 +0000
+Subject: [PATCH] feat: carry media bytes over the browser wire
+
+The browser has no media files: a download streams into a memory cache
+the page draws the bytes from, and the file picker reads into bytes the
+send command carries. The desktop flow keeps its files and its dialog.
+An album card's own picture and a quoted file send stay for the next
+pass, each named in its place.
+---
+ Cargo.toml         |   7 +
+ src/app.rs         |  69 ++++
+ src/backend.rs     |  62 ++-
+ src/backend_web.rs | 982 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/image_cache.rs |  13 +
+ src/lib.rs         |   3 +
+ src/main.rs        |   5 +
+ src/picker.rs      |  91 +++++
+ 8 files changed, 1230 insertions(+), 2 deletions(-)
+ create mode 100644 src/picker.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 017e189..68d1512 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -313,6 +313,13 @@ web-sys = { version = "0.3", features = [
+     "MediaDevices",
+     "Navigator",
+     "MediaStreamTrack",
++    # The browser's file picker: an input element the page clicks.
++    "HtmlInputElement",
++    "HtmlElement",
++    "FileList",
++    "EventTarget",
++    "Document",
++    "Element",
+ ] }
+ js-sys = "0.3"
+ futures-util = { version = "0.3", default-features = false, features = ["async-await", "async-await-macro", "std"] }
+diff --git a/src/app.rs b/src/app.rs
+index cd1a7ab..00207b0 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -481,6 +481,14 @@ pub struct App {
+     account_before_adding: Option<AccountId>,
+     /// Whether the account switcher under our own avatar is open.
+     pub account_menu: bool,
++    /// Media bytes the backend delivered between frames. The events
++    /// carry no context, so the frame registers what landed.
++    #[cfg(target_family = "wasm")]
++    pub pending_media: std::collections::HashMap<String, Vec<u8>>,
++    /// Media re-fetches already asked for after a reload; the bytes
++    /// land through the pending map.
++    #[cfg(target_family = "wasm")]
++    pub refetching: std::collections::HashSet<(String, String, Option<usize>)>,
+     pub palette: Palette,
+     pub custom_themes: theme::Catalog,
+     applied_dark: Option<bool>,
+@@ -1636,6 +1644,10 @@ impl App {
+             adding_account: false,
+             account_before_adding: None,
+             account_menu: false,
++            #[cfg(target_family = "wasm")]
++            pending_media: std::collections::HashMap::new(),
++            #[cfg(target_family = "wasm")]
++            refetching: std::collections::HashSet::new(),
+             palette,
+             custom_themes: theme::Catalog::default(),
+             applied_dark: None,
+@@ -3860,6 +3872,37 @@ impl App {
+         }
+     }
+ 
++    /// Registers media bytes that arrived between frames. The events
++    /// carry no context, so the frame owns the registration.
++    #[cfg(target_family = "wasm")]
++    pub fn flush_media(&mut self, ctx: &egui::Context) {
++        for (uri, data) in std::mem::take(&mut self.pending_media) {
++            crate::image_cache::include(ctx, &uri, &data);
++        }
++    }
++
++    /// Asks the backend again for media the page drew without bytes.
++    /// After a reload the archive still names what was downloaded;
++    /// the bytes come back on demand, one ask per media.
++    #[cfg(target_family = "wasm")]
++    pub fn refetch_media(&mut self, ctx: &egui::Context) {
++        for uri in crate::image_cache::missing(ctx) {
++            let Some(key) = crate::backend::media_of_uri(&uri) else {
++                continue;
++            };
++            if !self.refetching.insert(key.clone()) {
++                continue;
++            }
++            let (chat, message, card) = key;
++            self.backend.send(crate::backend::Command::Download {
++                manual: true,
++                card,
++                chat,
++                message,
++            });
++        }
++    }
++
+     fn apply_backend_event(&mut self, event: Event, live: bool) {
+         match event {
+             Event::StorageStats {
+@@ -4343,6 +4386,27 @@ impl App {
+                     }
+                 }
+             }
++            #[cfg(target_family = "wasm")]
++            Event::MediaBytes { uri, data } => {
++                // The frame registers them: the events carry no context.
++                self.pending_media.insert(uri, data);
++            }
++            #[cfg(target_family = "wasm")]
++            Event::MediaState {
++                chat,
++                message,
++                card,
++                state,
++            } => {
++                if let Some(media) = self
++                    .conversations
++                    .get_mut(&chat)
++                    .and_then(|conversation| conversation.message_mut(&message))
++                    .and_then(|row| row.content.media_at_mut(card))
++                {
++                    media.state = state;
++                }
++            }
+             Event::MessageUpdated(message) => {
+                 let message = *message;
+                 // The starred panel holds its own copy. An edit has to
+@@ -8637,6 +8701,11 @@ impl App {
+             }
+             Action::Attach { documents } => {
+                 if let Some(chat) = self.open_chat.clone() {
++                    // The DOM picker runs on the page's thread; the
++                    // desktop dialog belongs to the worker thread.
++                    #[cfg(target_family = "wasm")]
++                    crate::picker::pick(chat, documents, &self.backend);
++                    #[cfg(not(target_family = "wasm"))]
+                     self.backend.send(Command::PickFiles { chat, documents });
+                 }
+             }
+diff --git a/src/backend.rs b/src/backend.rs
+index dc065af..31c5b93 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -513,6 +513,39 @@ pub enum Command {
+         mentions: Vec<String>,
+         quoting: Option<crate::model::ReplyTarget>,
+     },
++    /// Sends files the browser's file picker read into memory. The web
++    /// backend has no filesystem to read paths from, so the picker hands
++    /// over the bytes itself.
++    #[cfg(target_family = "wasm")]
++    SendFilesBytes {
++        chat: ChatId,
++        files: Vec<PickedFile>,
++        view_once: bool,
++        caption: Option<String>,
++        mentions: Vec<String>,
++        quoting: Option<crate::model::ReplyTarget>,
++    },
++    /// Internal reply of the web loop's download task, carrying the
++    /// bytes instead of a path.
++    #[cfg(target_family = "wasm")]
++    DownloadedBytes {
++        chat: ChatId,
++        id: String,
++        card: Option<usize>,
++        mime: String,
++        result: Result<Vec<u8>, String>,
++    },
++    /// Internal reply of the web loop's file send task: the sent row and
++    /// its archived raw land together, so a later download finds the
++    /// keys it needs.
++    #[cfg(target_family = "wasm")]
++    SentMedia {
++        chat: ChatId,
++        id: String,
++        row: Box<crate::model::Message>,
++        raw: Option<Vec<u8>>,
++        display: (String, Vec<u8>),
++    },
+     /// Syncs chat mute state. `Some(0)` is indefinite and `None` unmutes.
+     SetMuted(ChatId, Option<i64>),
+     /// Locks or unlocks a chat (the locked folder).
+@@ -1219,6 +1252,16 @@ pub enum Command {
+     },
+ }
+ 
++/// A file the browser's file picker read into memory. The web backend has
++/// no filesystem, so the picker hands over name, MIME type, and bytes.
++#[cfg(target_family = "wasm")]
++#[derive(Clone, Debug)]
++pub struct PickedFile {
++    pub name: String,
++    pub mime: String,
++    pub bytes: Vec<u8>,
++}
++
+ #[derive(Debug)]
+ pub enum Event {
+     Blocklist {
+@@ -1490,6 +1533,23 @@ pub enum Event {
+         message: String,
+         result: Result<PathBuf, String>,
+     },
++    /// Downloaded media bytes the page shows under `uri`. The browser
++    /// keeps no media files, so the bytes cross with the event.
++    #[cfg(target_family = "wasm")]
++    MediaBytes {
++        uri: String,
++        data: Vec<u8>,
++    },
++    /// A download's state changed where the row carries no path. The
++    /// model's download state does not serialize, so it crosses
++    /// explicitly.
++    #[cfg(target_family = "wasm")]
++    MediaState {
++        chat: ChatId,
++        message: String,
++        card: Option<usize>,
++        state: crate::model::MediaState,
++    },
+     /// Link-time history sync state.
+     Syncing(bool),
+     /// Reported history-sync percentage.
+@@ -2025,4 +2085,4 @@ impl Backend {
+ mod web_backend;
+ 
+ #[cfg(target_family = "wasm")]
+-pub use web_backend::{Backend, Waker, forced_main_thread, set_context, wire};
++pub use web_backend::{Backend, Waker, forced_main_thread, media_of_uri, set_context, wire};
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index b0451a3..db5daa2 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -17,10 +17,11 @@ use super::classify::{
+     thumbnail_of,
+ };
+ use super::{Command, Event, LinkStatus, read_sync::ReadSync};
+-use crate::model::{Chat, ChatKind, Contact, Delivery, MentionRef, Message};
++use crate::model::{Chat, ChatKind, Contact, Delivery, MediaState, MentionRef, Message};
+ use crate::time::Instant;
+ use whatsapp_rust::prelude::wa;
+ use whatsapp_rust::prelude::{MessageBuilderExt as _, MessageExt as _};
++use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
+ use whatsapp_rust::wacore_binary::jid::JidExt as _;
+ use whatsapp_rust::waproto::buffa::Message as _;
+ 
+@@ -114,6 +115,12 @@ impl Backend {
+         let _ = self.commands.send(command);
+     }
+ 
++    /// A sender the page's own async flows can hold beyond the call.
++    /// The DOM picker outlives the click that opened it.
++    pub fn sender(&self) -> tokio::sync::mpsc::UnboundedSender<Command> {
++        self.commands.clone()
++    }
++
+     /// Interface flag; the loop drops the connection once it has one to
+     /// keep.
+     pub fn set_offline(&mut self, offline: bool) {
+@@ -229,6 +236,56 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+                 Command::LoadChat { chat, before } => {
+                     Some(wire::WireCommand::LoadChat { chat, before })
+                 }
++                Command::Download {
++                    manual,
++                    card,
++                    chat,
++                    message,
++                } => Some(wire::WireCommand::Download {
++                    manual,
++                    card,
++                    chat,
++                    message,
++                }),
++                Command::SendImage {
++                    chat,
++                    width,
++                    height,
++                    rgba,
++                    view_once,
++                    caption,
++                    mentions,
++                    ..
++                } => Some(wire::WireCommand::SendImage {
++                    chat,
++                    width,
++                    height,
++                    rgba: wire::encode(&rgba),
++                    view_once,
++                    caption,
++                    mentions,
++                }),
++                Command::SendFilesBytes {
++                    chat,
++                    files,
++                    view_once,
++                    caption,
++                    mentions,
++                    ..
++                } => Some(wire::WireCommand::SendFilesBytes {
++                    chat,
++                    files: files
++                        .into_iter()
++                        .map(|file| wire::WirePickedFile {
++                            name: file.name,
++                            mime: file.mime,
++                            data: wire::encode(&file.bytes),
++                        })
++                        .collect(),
++                    view_once,
++                    caption,
++                    mentions,
++                }),
+                 _ => None,
+             };
+             if let Some(wire) = wire
+@@ -262,6 +319,10 @@ fn worker_constructor(window: &web_sys::Window) -> bool {
+ /// Loop state: archive plus what the handlers read, carried beside the
+ /// loop like the native worker's `Worker` carries it. Handlers mirror
+ /// the native path minus polls, stickers, pins, and contact writes.
++/// Media bytes the loop keeps in memory, by chat, message, and card.
++type MediaCache =
++    Arc<std::sync::Mutex<std::collections::HashMap<(String, String, Option<usize>), Vec<u8>>>>;
++
+ struct LoopState {
+     archive: crate::archive::Archive,
+     events: std::sync::mpsc::Sender<Event>,
+@@ -274,6 +335,12 @@ struct LoopState {
+     lid_to_pn: std::collections::HashMap<String, String>,
+     read_sync: ReadSync,
+     syncing: bool,
++    /// Downloaded media bytes by message, kept so a viewer opened again in
++    /// the same session answers without another transfer. Nothing persists:
++    /// a reload re-fetches on demand.
++    media: MediaCache,
++    /// Downloads already in flight; a click while one runs is a no-op.
++    downloads: std::collections::HashSet<(String, String, Option<usize>)>,
+ }
+ 
+ impl LoopState {
+@@ -305,6 +372,8 @@ impl LoopState {
+             lid_to_pn,
+             read_sync: ReadSync::default(),
+             syncing: false,
++            media: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
++            downloads: std::collections::HashSet::new(),
+         }
+     }
+ 
+@@ -1040,6 +1109,316 @@ impl LoopState {
+         });
+     }
+ 
++    /// Downloads one attachment into memory, mirroring the desktop
++    /// worker's download: the archived message carries the keys, the
++    /// automatic limit applies, and an expired one asks the phone to
++    /// re-upload it before a single retry.
++    fn download(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        manual: bool,
++        chat: String,
++        id: String,
++        card: Option<usize>,
++    ) {
++        if !self.downloads.insert((chat.clone(), id.clone(), card)) {
++            return;
++        }
++        let raw = self.archive.raw(&chat, &id).ok().flatten();
++        let message = raw.and_then(|raw| wa::Message::decode_from_slice(&raw).ok());
++        let Some(message) = message else {
++            self.downloaded(
++                chat,
++                id,
++                card,
++                String::new(),
++                Err("Attachment download keys are missing".to_owned()),
++            );
++            return;
++        };
++        let original = message.get_base_message().clone();
++        if card.is_some() {
++            // An album card's own picture is not carried yet; the album's
++            // own message downloads as a whole.
++            self.downloaded(
++                chat,
++                id,
++                card,
++                String::new(),
++                Err("This card has no downloadable image".to_owned()),
++            );
++            return;
++        }
++        let Some((downloadable, mime, media_key)) = select_media(&original) else {
++            self.downloaded(
++                chat,
++                id,
++                card,
++                String::new(),
++                Err("This message has no downloadable file".to_owned()),
++            );
++            return;
++        };
++        if !manual && attachment_too_large(downloadable.file_length()) {
++            self.downloaded(chat, id, card, mime, Err(ATTACHMENT_LIMIT_ERROR.to_owned()));
++            return;
++        }
++        let limit = if manual {
++            u64::MAX
++        } else {
++            crate::model::ATTACHMENT_DOWNLOAD_LIMIT
++        };
++        let jid = Self::jid_of(&chat).filter(|jid| jid.is_group());
++        let sender = self
++            .archive
++            .message(&chat, &id)
++            .ok()
++            .flatten()
++            .map(|row| (row.sender, row.from_me));
++        let (participant, from_me) = sender.map_or((None, false), |(sender, from_me)| {
++            (Self::jid_of(&sender), from_me)
++        });
++        let commands = self.commands.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let result = fetch_media(
++                &client,
++                downloadable,
++                original,
++                limit,
++                media_key,
++                jid,
++                participant,
++                from_me,
++                &id,
++            )
++            .await;
++            let _ = commands.send(Command::DownloadedBytes {
++                chat,
++                id,
++                card,
++                mime,
++                result,
++            });
++        });
++    }
++
++    /// Answers a finished download: the bytes land in the cache, the
++    /// archive keeps the media path, and the page receives both.
++    fn downloaded(
++        &mut self,
++        chat: String,
++        id: String,
++        card: Option<usize>,
++        mime: String,
++        result: Result<Vec<u8>, String>,
++    ) {
++        self.downloads.remove(&(chat.clone(), id.clone(), card));
++        match result {
++            Ok(bytes) => {
++                let path = media_path(&chat, &id, card, &mime);
++                if let Err(error) = self
++                    .archive
++                    .put_media_path_at(&chat, &id, card, Some(&path))
++                {
++                    log::warn!("could not record a downloaded attachment's path: {error}");
++                }
++                self.media
++                    .lock()
++                    .unwrap_or_else(|poisoned| poisoned.into_inner())
++                    .insert((chat.clone(), id.clone(), card), bytes.clone());
++                self.emit(Event::MediaBytes {
++                    uri: crate::util::image_uri(&path),
++                    data: bytes,
++                });
++                self.emit_message(&chat, &id);
++            }
++            Err(error) => {
++                self.emit(Event::MediaState {
++                    chat,
++                    message: id,
++                    card,
++                    state: MediaState::Failed(error),
++                });
++            }
++        }
++    }
++
++    /// Sends a pasted picture, mirroring the desktop worker's send at the
++    /// web loop's level: the pixels encode to JPEG, the upload carries
++    /// them, and the outbound row shows the picture again in the chat.
++    #[allow(clippy::too_many_arguments)]
++    fn send_pasted_image(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        width: u32,
++        height: u32,
++        rgba: Vec<u8>,
++        view_once: bool,
++        caption: Option<String>,
++        mentions: Vec<String>,
++        quoting: Option<crate::model::ReplyTarget>,
++    ) {
++        let Some(jid) = Self::jid_of(&chat) else {
++            self.emit(Event::Error("Not a WhatsApp address".to_owned()));
++            return;
++        };
++        let encoded = encode_raster(width, height, &rgba);
++        let files = vec![super::PickedFile {
++            name: "picture.jpg".to_owned(),
++            mime: "image/jpeg".to_owned(),
++            bytes: encoded,
++        }];
++        // A pasted picture keeps its pixels through the send, so the row
++        // shows it again from the clipboard rather than a re-download.
++        self.send_bytes(
++            client, jid, chat, files, view_once, caption, mentions, quoting,
++        );
++    }
++
++    /// Sends files the browser's picker read into memory. Pictures send as
++    /// picture messages; everything else sends as a document, the way the
++    /// desktop's document flow takes any file.
++    #[allow(clippy::too_many_arguments)]
++    fn send_picked_files(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        chat: String,
++        files: Vec<super::PickedFile>,
++        view_once: bool,
++        caption: Option<String>,
++        mentions: Vec<String>,
++        quoting: Option<crate::model::ReplyTarget>,
++    ) {
++        let Some(jid) = Self::jid_of(&chat) else {
++            self.emit(Event::Error("Not a WhatsApp address".to_owned()));
++            return;
++        };
++        self.send_bytes(
++            client, jid, chat, files, view_once, caption, mentions, quoting,
++        );
++    }
++
++    /// Uploads and sends every file, in pick order, mirroring the
++    /// desktop worker's per-file flow: the message uploads first, then
++    /// the outbound row and its archived raw land together, so a
++    /// later download finds the keys it needs.
++    #[allow(clippy::too_many_arguments)]
++    fn send_bytes(
++        &mut self,
++        client: std::sync::Arc<whatsapp_rust::prelude::Client>,
++        jid: whatsapp_rust::prelude::Jid,
++        chat: String,
++        files: Vec<super::PickedFile>,
++        view_once: bool,
++        caption: Option<String>,
++        mentions: Vec<String>,
++        _quoting: Option<crate::model::ReplyTarget>,
++    ) {
++        let mut prepared: Vec<(super::PickedFile, bool)> = Vec::new();
++        for (index, file) in files.into_iter().enumerate() {
++            prepared.push((file, index == 0));
++        }
++        let commands = self.commands.clone();
++        let me = self.me();
++        wasm_bindgen_futures::spawn_local(async move {
++            for (file, first) in prepared {
++                let caption = if first { caption.clone() } else { None };
++                let mentions = if first { mentions.clone() } else { Vec::new() };
++                let id = client.generate_message_id().into_string();
++                let outcome = prepare_file(
++                    &client,
++                    &file,
++                    &chat,
++                    &id,
++                    &me,
++                    caption,
++                    mentions,
++                    view_once && first,
++                )
++                .await;
++                let outcome = match outcome {
++                    Ok(outcome) => match whatsapp_rust::MessageId::new(&id) {
++                        Ok(message_id) => {
++                            let PreparedFile {
++                                message,
++                                row,
++                                raw,
++                                display,
++                            } = outcome;
++                            client
++                                .send(
++                                    whatsapp_rust::SendRequest::new(&jid, message).with_options(
++                                        whatsapp_rust::SendOptions::default()
++                                            .with_message_id(message_id),
++                                    ),
++                                )
++                                .await
++                                .map_err(|error| error.to_string())
++                                .map(|_| (row, raw, display))
++                        }
++                        Err(error) => Err(error.to_string()),
++                    },
++                    Err(error) => Err(error),
++                };
++                match outcome {
++                    Ok((row, raw, display)) => {
++                        let _ = commands.send(Command::SentMedia {
++                            chat: chat.clone(),
++                            id,
++                            row: Box::new(row),
++                            raw,
++                            display: (crate::util::image_uri(&display.0), display.1),
++                        });
++                    }
++                    Err(error) => {
++                        let _ = commands.send(Command::Sent {
++                            chat: chat.clone(),
++                            id: String::new(),
++                            error: Some(format!("Could not send the file: {error}")),
++                        });
++                    }
++                }
++            }
++        });
++    }
++
++    /// Lands a sent file's row: the archive keeps row and raw together,
++    /// the page receives the row and the bytes to show it.
++    fn sent_media(
++        &mut self,
++        chat: String,
++        id: String,
++        row: Box<crate::model::Message>,
++        raw: Option<Vec<u8>>,
++        display: (String, Vec<u8>),
++    ) {
++        let stored = *row;
++        if let Err(error) = self.archive.insert_message(&stored, raw.as_deref()) {
++            log::warn!("could not store a message: {error}");
++            return;
++        }
++        let (uri, data) = display;
++        let shown = !data.is_empty();
++        if shown {
++            self.media
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner())
++                .insert((chat.clone(), id.clone(), None), data.clone());
++            self.emit(Event::MediaBytes { uri, data });
++        }
++        let rows = vec![stored];
++        self.ensure_chat(&chat, None);
++        self.emit(Event::Messages {
++            chat: chat.clone(),
++            messages: rows,
++            older: false,
++            complete: false,
++        });
++        self.emit_chat(&chat);
++        self.on_sent(chat, id, None);
++    }
++
+     /// Marks a chat read: unread reset, receipts, read-state sync.
+     fn mark_read(
+         &mut self,
+@@ -1213,6 +1592,425 @@ impl LoopState {
+     }
+ }
+ 
++/// The automatic download limit, mirrored from the desktop worker: the
++/// browser never transfers more than the reader asked to see.
++const ATTACHMENT_LIMIT_ERROR: &str =
++    "This attachment is larger than the 64 MiB automatic download limit";
++
++fn attachment_too_large(size: Option<u64>) -> bool {
++    size.is_some_and(|size| size > crate::model::ATTACHMENT_DOWNLOAD_LIMIT)
++}
++
++/// The name an attachment's bytes are shown by. The browser has no media
++/// files; the name still tells message and card apart, and the archive
++/// keeps it so a reload knows what to re-fetch.
++fn media_path(chat: &str, id: &str, card: Option<usize>, mime: &str) -> std::path::PathBuf {
++    let card = card.map_or_else(|| id.to_owned(), |index| format!("{id}-card-{index}"));
++    let extension = mime
++        .rsplit_once('/')
++        .map_or(mime, |(_, sub)| sub)
++        .chars()
++        .filter(char::is_ascii_alphanumeric)
++        .collect::<String>();
++    let named = if extension.is_empty() {
++        card
++    } else {
++        format!("{card}.{extension}")
++    };
++    std::path::PathBuf::from("media").join(chat).join(named)
++}
++
++/// Answers what a media URI names. The inverse of [`media_path`]: the
++/// chat, the message, and the card the bytes belong to.
++pub fn media_of_uri(uri: &str) -> Option<(String, String, Option<usize>)> {
++    let path = uri.strip_prefix("file://")?;
++    let mut segments = path.split('/');
++    if segments.next()? != "media" {
++        return None;
++    }
++    let chat = segments.next()?.to_owned();
++    let named = segments.next()?;
++    let (stem, _) = named.rsplit_once('.')?;
++    match stem.rsplit_once("-card-") {
++        Some((id, card)) => Some((chat, id.to_owned(), card.parse().ok())),
++        None => Some((chat, stem.to_owned(), None)),
++    }
++}
++
++/// Picks the media a message carries, mirroring the desktop worker's
++/// selection: the message's own image, video, audio, document, or
++/// sticker, with its MIME type and download key.
++fn select_media(base: &wa::Message) -> Option<(Box<dyn Downloadable>, String, Vec<u8>)> {
++    if let Some(image) = base.image_message.as_option() {
++        return Some((
++            Box::new(image.clone()),
++            image.mimetype.clone().unwrap_or_default(),
++            image.media_key.clone().unwrap_or_default(),
++        ));
++    }
++    if let Some(video) = base
++        .video_message
++        .as_option()
++        .or(base.ptv_message.as_option())
++    {
++        return Some((
++            Box::new(video.clone()),
++            video.mimetype.clone().unwrap_or_default(),
++            video.media_key.clone().unwrap_or_default(),
++        ));
++    }
++    if let Some(audio) = base.audio_message.as_option() {
++        return Some((
++            Box::new(audio.clone()),
++            audio.mimetype.clone().unwrap_or_default(),
++            audio.media_key.clone().unwrap_or_default(),
++        ));
++    }
++    if let Some(document) = base.document_message.as_option() {
++        return Some((
++            Box::new(document.clone()),
++            document.mimetype.clone().unwrap_or_default(),
++            document.media_key.clone().unwrap_or_default(),
++        ));
++    }
++    if let Some(sticker) = base.sticker_message.as_option() {
++        return Some((
++            Box::new(sticker.clone()),
++            sticker.mimetype.clone().unwrap_or_default(),
++            sticker.media_key.clone().unwrap_or_default(),
++        ));
++    }
++    None
++}
++
++/// Points a message's media at a re-uploaded direct path, mirroring the
++/// desktop worker's refresh. Answers whether the message carries media
++/// the path can reach.
++fn point_at_direct_path(base: &mut wa::Message, direct: &str) -> bool {
++    if let Some(media) = base.image_message.as_option_mut() {
++        media.direct_path = Some(direct.to_owned());
++        media.url = None;
++        return true;
++    }
++    if let Some(media) = base
++        .video_message
++        .as_option_mut()
++        .or(base.ptv_message.as_option_mut())
++    {
++        media.direct_path = Some(direct.to_owned());
++        media.url = None;
++        return true;
++    }
++    if let Some(media) = base.audio_message.as_option_mut() {
++        media.direct_path = Some(direct.to_owned());
++        media.url = None;
++        return true;
++    }
++    if let Some(media) = base.document_message.as_option_mut() {
++        media.direct_path = Some(direct.to_owned());
++        media.url = None;
++        return true;
++    }
++    if let Some(media) = base.sticker_message.as_option_mut() {
++        media.direct_path = Some(direct.to_owned());
++        media.url = None;
++        return true;
++    }
++    false
++}
++
++/// Encodes pasted pixels to JPEG, the way the desktop worker encodes a
++/// clipboard picture before its upload.
++fn encode_raster(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
++    let Some(image) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) else {
++        return Vec::new();
++    };
++    let dynamic = image::DynamicImage::ImageRgba8(image);
++    let mut encoded = Vec::new();
++    let writer = std::io::Cursor::new(&mut encoded);
++    let Ok(()) =
++        image::codecs::jpeg::JpegEncoder::new_with_quality(writer, 88).encode_image(&dynamic)
++    else {
++        return Vec::new();
++    };
++    encoded
++}
++
++/// What a prepared file send carries: the proto message, the outbound
++/// row, the archived raw, and the bytes the chat shows the file by.
++struct PreparedFile {
++    message: wa::Message,
++    row: crate::model::Message,
++    raw: Option<Vec<u8>>,
++    display: (std::path::PathBuf, Vec<u8>),
++}
++
++/// The row a sent file lands in the chat by, at the text loop's level:
++/// pending delivery, updated when WhatsApp answers.
++fn outbound_row(
++    chat: &str,
++    id: &str,
++    me: &str,
++    content: crate::model::Content,
++) -> crate::model::Message {
++    crate::model::Message {
++        id: id.to_owned(),
++        chat: chat.to_owned(),
++        sender: me.to_owned(),
++        sender_name: None,
++        from_me: true,
++        timestamp: crate::util::now(),
++        content,
++        status: crate::model::Delivery::Pending,
++        delivered_at: None,
++        read_at: None,
++        quoted: None,
++        reactions: Vec::new(),
++        history_order: None,
++        edited: false,
++        mentions: Vec::new(),
++        forwarded: false,
++        thumbnail: None,
++    }
++}
++
++/// Prepares one picked file for sending, mirroring the desktop worker's
++/// prepare: pictures encode to JPEG, everything else sends as a
++/// document carrying its name.
++#[allow(clippy::too_many_arguments)]
++async fn prepare_file(
++    client: &whatsapp_rust::prelude::Client,
++    file: &super::PickedFile,
++    chat: &str,
++    id: &str,
++    me: &str,
++    caption: Option<String>,
++    mentions: Vec<String>,
++    view_once: bool,
++) -> Result<PreparedFile, String> {
++    let picture = matches!(
++        file.mime.as_str(),
++        "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
++    );
++    if picture {
++        let bytes = if file.mime == "image/jpeg" {
++            file.bytes.clone()
++        } else {
++            let decoded =
++                image::load_from_memory(&file.bytes).map_err(|error| error.to_string())?;
++            let mut encoded = Vec::new();
++            let writer = std::io::Cursor::new(&mut encoded);
++            image::codecs::jpeg::JpegEncoder::new_with_quality(writer, 88)
++                .encode_image(&decoded)
++                .map_err(|error| error.to_string())?;
++            encoded
++        };
++        let upload = client
++            .upload(
++                bytes.clone(),
++                whatsapp_rust::download::MediaType::Image,
++                whatsapp_rust::UploadOptions::default(),
++            )
++            .await
++            .map_err(|error| error.to_string())?;
++        let mut message = whatsapp_rust::media::image_message(
++            upload,
++            whatsapp_rust::media::ImageOptions::default()
++                .with_mimetype("image/jpeg")
++                .with_caption(caption.clone().unwrap_or_default())
++                .with_context_info(Box::new({
++                    let mut context = wa::ContextInfo::default();
++                    context.mentioned_jid = mentions;
++                    context
++                })),
++        );
++        if view_once && let Some(image) = message.image_message.as_option_mut() {
++            image.view_once = Some(true);
++        }
++        let media = super::classify::media(
++            Some(&"image/jpeg".to_owned()),
++            Some(bytes.len() as u64),
++            None,
++            None,
++        );
++        let path = media_path(chat, id, None, "image/jpeg");
++        return Ok(PreparedFile {
++            message,
++            row: outbound_row(
++                chat,
++                id,
++                me,
++                crate::model::Content::Image {
++                    caption,
++                    media,
++                    motion: None,
++                },
++            ),
++            raw: None,
++            display: (path, bytes),
++        });
++    }
++    let upload = client
++        .upload(
++            file.bytes.clone(),
++            whatsapp_rust::download::MediaType::Document,
++            whatsapp_rust::UploadOptions::default(),
++        )
++        .await
++        .map_err(|error| error.to_string())?;
++    let message = whatsapp_rust::media::document_message(
++        upload,
++        whatsapp_rust::media::DocumentOptions::default()
++            .with_mimetype(file.mime.clone())
++            .with_file_name(file.name.clone())
++            .with_caption(caption.clone().unwrap_or_default()),
++    );
++    let media = super::classify::media(Some(&file.mime), Some(file.bytes.len() as u64), None, None);
++    let path = media_path(chat, id, None, &file.mime);
++    Ok(PreparedFile {
++        message,
++        row: outbound_row(
++            chat,
++            id,
++            me,
++            crate::model::Content::Document {
++                media,
++                file_name: file.name.clone(),
++                caption,
++                pages: None,
++            },
++        ),
++        raw: None,
++        display: (path, file.bytes.clone()),
++    })
++}
++
++/// Downloads one attachment's bytes into memory, mirroring the desktop
++/// worker's fetch: the limit applies while streaming, and an expired one
++/// asks the phone to re-upload it before a single retry.
++#[allow(clippy::too_many_arguments)]
++async fn fetch_media(
++    client: &whatsapp_rust::prelude::Client,
++    downloadable: Box<dyn Downloadable>,
++    base: wa::Message,
++    limit: u64,
++    media_key: Vec<u8>,
++    jid: Option<whatsapp_rust::prelude::Jid>,
++    participant: Option<whatsapp_rust::prelude::Jid>,
++    from_me: bool,
++    id: &str,
++) -> Result<Vec<u8>, String> {
++    match download_bytes(client, downloadable.as_ref(), limit).await {
++        Ok(bytes) => Ok(bytes),
++        Err(error) => {
++            let text = error.to_string();
++            let expired = ["403", "404", "410"].iter().any(|code| text.contains(code));
++            let (Some(jid), true) = (jid, expired && !media_key.is_empty()) else {
++                return Err(text);
++            };
++            let Ok(media_key) = <[u8; 32]>::try_from(media_key.as_slice()) else {
++                return Err(text);
++            };
++            let target = match whatsapp_rust::MessageId::new(id).and_then(|id| {
++                whatsapp_rust::MessageRef::new(&jid, id, participant.as_ref(), from_me)
++            }) {
++                Ok(target) => target,
++                Err(_) => return Err(text),
++            };
++            let request = whatsapp_rust::MediaReuploadRequest {
++                target,
++                media_key: &media_key,
++            };
++            match client.media_reupload().request(&request).await {
++                Ok(whatsapp_rust::MediaRetryResult::Success { direct_path }) => {
++                    let mut refreshed = base;
++                    if point_at_direct_path(&mut refreshed, &direct_path)
++                        && let Some((again, ..)) = select_media(&refreshed)
++                    {
++                        download_bytes(client, again.as_ref(), limit).await
++                    } else {
++                        Err(text)
++                    }
++                }
++                Ok(_) => Err("No longer available on WhatsApp's servers".to_owned()),
++                Err(_) => Err("No longer available on WhatsApp's servers".to_owned()),
++            }
++        }
++    }
++}
++
++/// Streams a verified attachment into memory without accepting more
++/// than `limit` bytes.
++async fn download_bytes(
++    client: &whatsapp_rust::prelude::Client,
++    downloadable: &dyn Downloadable,
++    limit: u64,
++) -> Result<Vec<u8>, String> {
++    let writer = LimitedCursor::new(limit);
++    let writer = client
++        .download_to_writer(downloadable, writer, Default::default())
++        .await
++        .map_err(|error| error.to_string())?;
++    if writer.truncated {
++        return Err(ATTACHMENT_LIMIT_ERROR.to_owned());
++    }
++    Ok(writer.into_bytes())
++}
++
++/// A download sink that keeps the bytes in memory and refuses to grow
++/// beyond the limit the desktop writer keeps.
++struct LimitedCursor {
++    bytes: std::io::Cursor<Vec<u8>>,
++    limit: u64,
++    truncated: bool,
++}
++
++impl LimitedCursor {
++    fn new(limit: u64) -> Self {
++        Self {
++            bytes: std::io::Cursor::new(Vec::new()),
++            limit,
++            truncated: false,
++        }
++    }
++
++    fn into_bytes(self) -> Vec<u8> {
++        self.bytes.into_inner()
++    }
++}
++
++impl std::io::Write for LimitedCursor {
++    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
++        let after = self.bytes.get_ref().len() as u64 + buffer.len() as u64;
++        if after > self.limit {
++            self.truncated = true;
++            return Err(std::io::Error::other(ATTACHMENT_LIMIT_ERROR));
++        }
++        std::io::Write::write(&mut self.bytes, buffer)
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        std::io::Write::flush(&mut self.bytes)
++    }
++}
++
++impl std::io::Seek for LimitedCursor {
++    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
++        std::io::Seek::seek(&mut self.bytes, position)
++    }
++}
++
++impl DownloadWriter for LimitedCursor {
++    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
++        if len > self.limit {
++            self.truncated = true;
++            return Err(std::io::Error::other(ATTACHMENT_LIMIT_ERROR));
++        }
++        let _ = self.bytes.truncate(len);
++        Ok(())
++    }
++}
++
+ async fn run(
+     dirs: crate::paths::AccountDirs,
+     events: std::sync::mpsc::Sender<Event>,
+@@ -1419,6 +2217,72 @@ async fn run(
+                     }) => {
+                         state.on_read_sync_finished(handle.client(), chat, through, success);
+                     }
++                    Some(Command::Download {
++                        manual,
++                        card,
++                        chat,
++                        message,
++                    }) => {
++                        state.download(handle.client(), manual, chat, message, card);
++                    }
++                    Some(Command::DownloadedBytes {
++                        chat,
++                        id,
++                        card,
++                        mime,
++                        result,
++                    }) => {
++                        state.downloaded(chat, id, card, mime, result);
++                    }
++                    Some(Command::SentMedia {
++                        chat,
++                        id,
++                        row,
++                        raw,
++                        display,
++                    }) => {
++                        state.sent_media(chat, id, row, raw, display);
++                    }
++                    Some(Command::SendImage {
++                        chat,
++                        width,
++                        height,
++                        rgba,
++                        view_once,
++                        caption,
++                        mentions,
++                        quoting,
++                    }) => {
++                        state.send_pasted_image(
++                            handle.client(),
++                            chat,
++                            width,
++                            height,
++                            rgba,
++                            view_once,
++                            caption,
++                            mentions,
++                            quoting,
++                        );
++                    }
++                    Some(Command::SendFilesBytes {
++                        chat,
++                        files,
++                        view_once,
++                        caption,
++                        mentions,
++                        quoting,
++                    }) => {
++                        state.send_picked_files(
++                            handle.client(),
++                            chat,
++                            files,
++                            view_once,
++                            caption,
++                            mentions,
++                            quoting,
++                        );
++                    }
+                     _ => {}
+                 }
+             }
+@@ -1447,6 +2311,7 @@ pub mod wire {
+     //! Serializing the app's whole `Command`/`Event` model is a bigger
+     //! change than the worker needs; the wire grows with the backend.
+ 
++    use base64::Engine as _;
+     use serde::{Deserialize, Serialize};
+ 
+     use super::{Event, LinkStatus};
+@@ -1495,11 +2360,52 @@ pub mod wire {
+         SyncProgress {
+             progress: u32,
+         },
++        MediaBytes {
++            uri: String,
++            data: String,
++        },
++        MediaState {
++            chat: String,
++            message: String,
++            card: Option<usize>,
++            state: WireMediaState,
++        },
+         Error {
+             error: String,
+         },
+     }
+ 
++    /// A download state as it crosses the wire, the model's own states
++    /// without the bytes.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    pub enum WireMediaState {
++        Idle,
++        Downloading,
++        Failed { error: String },
++    }
++
++    impl From<&crate::model::MediaState> for WireMediaState {
++        fn from(state: &crate::model::MediaState) -> Self {
++            match state {
++                crate::model::MediaState::Idle => Self::Idle,
++                crate::model::MediaState::Downloading => Self::Downloading,
++                crate::model::MediaState::Failed(error) => Self::Failed {
++                    error: error.clone(),
++                },
++            }
++        }
++    }
++
++    impl From<WireMediaState> for crate::model::MediaState {
++        fn from(state: WireMediaState) -> Self {
++            match state {
++                WireMediaState::Idle => Self::Idle,
++                WireMediaState::Downloading => Self::Downloading,
++                WireMediaState::Failed { error } => Self::Failed(error),
++            }
++        }
++    }
++
+     /// A contact as it crosses the wire: the model's own fields.
+     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+     pub struct WireContact {
+@@ -1683,6 +2589,21 @@ pub mod wire {
+                 Event::SyncProgress(progress) => Some(Self::SyncProgress {
+                     progress: *progress,
+                 }),
++                Event::MediaBytes { uri, data } => Some(Self::MediaBytes {
++                    uri: uri.clone(),
++                    data: encode(data),
++                }),
++                Event::MediaState {
++                    chat,
++                    message,
++                    card,
++                    state,
++                } => Some(Self::MediaState {
++                    chat: chat.clone(),
++                    message: message.clone(),
++                    card: *card,
++                    state: state.into(),
++                }),
+                 Event::Error(error) => Some(Self::Error {
+                     error: error.clone(),
+                 }),
+@@ -1728,6 +2649,21 @@ pub mod wire {
+                 Self::Drafts { drafts } => Event::Drafts(drafts),
+                 Self::Syncing { syncing } => Event::Syncing(syncing),
+                 Self::SyncProgress { progress } => Event::SyncProgress(progress),
++                Self::MediaBytes { uri, data } => Event::MediaBytes {
++                    uri,
++                    data: decode(&data),
++                },
++                Self::MediaState {
++                    chat,
++                    message,
++                    card,
++                    state,
++                } => Event::MediaState {
++                    chat,
++                    message,
++                    card,
++                    state: state.into(),
++                },
+                 Self::Error { error } => Event::Error(error),
+             }
+         }
+@@ -1751,6 +2687,50 @@ pub mod wire {
+             chat: String,
+             before: Option<(i64, String)>,
+         },
++        Download {
++            manual: bool,
++            card: Option<usize>,
++            chat: String,
++            message: String,
++        },
++        SendImage {
++            chat: String,
++            width: u32,
++            height: u32,
++            rgba: String,
++            view_once: bool,
++            caption: Option<String>,
++            mentions: Vec<String>,
++        },
++        SendFilesBytes {
++            chat: String,
++            files: Vec<WirePickedFile>,
++            view_once: bool,
++            caption: Option<String>,
++            mentions: Vec<String>,
++        },
++    }
++
++    /// A file the browser's picker read into memory, as it crosses
++    /// `postMessage`: bytes travel base64-coded.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    pub struct WirePickedFile {
++        pub name: String,
++        pub mime: String,
++        pub data: String,
++    }
++
++    /// Base64 for the wire; the engine is the pinned one the project
++    /// already uses for its settings.
++    pub fn encode(bytes: &[u8]) -> String {
++        base64::engine::general_purpose::STANDARD.encode(bytes)
++    }
++
++    /// Answers [`encode`]; a payload only this module wrote.
++    pub fn decode(text: &str) -> Vec<u8> {
++        base64::engine::general_purpose::STANDARD
++            .decode(text)
++            .unwrap_or_default()
+     }
+ 
+     impl From<&crate::model::Contact> for WireContact {
+diff --git a/src/image_cache.rs b/src/image_cache.rs
+index 11c6c3a..3724bca 100644
+--- a/src/image_cache.rs
++++ b/src/image_cache.rs
+@@ -94,6 +94,19 @@ pub fn forget(ctx: &egui::Context, uri: &str) {
+     ctx.forget_image(uri);
+ }
+ 
++/// URIs drawn this session whose bytes never arrived. After a reload
++/// these are the media the archive still names; the bytes come back
++/// on demand.
++pub fn missing(ctx: &egui::Context) -> Vec<String> {
++    let registry = registry(ctx);
++    let entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
++    entries
++        .iter()
++        .filter(|(_, entry)| !entry.registered)
++        .map(|(uri, _)| uri.clone())
++        .collect()
++}
++
+ /// Forgets the images that have not been drawn for the longest.
+ ///
+ /// Images the current frame drew are never forgotten, so a frame that shows
+diff --git a/src/lib.rs b/src/lib.rs
+index 5ef8923..0a9e4b0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -28,6 +28,9 @@ pub mod demo;
+ pub mod diagnostics;
+ pub mod emoji;
+ pub mod file;
++#[cfg(target_family = "wasm")]
++pub mod picker;
++
+ pub mod geo;
+ pub mod group_admin;
+ pub mod i18n;
+diff --git a/src/main.rs b/src/main.rs
+index b783427..a1dd46e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -766,6 +766,11 @@ impl eframe::App for Shell {
+     }
+ 
+     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
++        #[cfg(target_family = "wasm")]
++        {
++            self.app.flush_media(ctx);
++            self.app.refetch_media(ctx);
++        }
+         let mut stalls = std::mem::take(&mut self.stalls);
+         stalls.logic(|| self.window_logic(ctx, frame));
+         self.stalls = stalls;
+diff --git a/src/picker.rs b/src/picker.rs
+new file mode 100644
+index 0000000..8cdc80d
+--- /dev/null
++++ b/src/picker.rs
+@@ -0,0 +1,91 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The browser's file picker, standing in for the desktop dialog the
++//! worker thread opens. The DOM runs on the page's thread, so the app
++//! itself opens the input element and reads the files it picked, and
++//! the bytes cross to the backend worker with the send command.
++
++use wasm_bindgen::JsCast as _;
++
++use crate::backend::{Backend, Command, PickedFile};
++
++/// Opens the browser's file picker for `chat` and sends what it read.
++/// The element stays alive until the picker answers; its listener then
++/// reads every file and hands the bytes over.
++pub fn pick(chat: String, documents: bool, backend: &Backend) {
++    let sender = backend.sender();
++    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
++        return;
++    };
++    let Ok(input) = document.create_element("input") else {
++        return;
++    };
++    let _ = input.set_attribute("type", "file");
++    let _ = input.set_attribute("style", "display:none");
++    // The media picker offers WhatsApp's sendable kinds; the documents
++    // picker takes any file, the way the desktop dialog does.
++    if !documents {
++        let _ = input.set_attribute("accept", "image/*,video/*,audio/*");
++    }
++    let Ok(input) = input.dyn_into::<web_sys::HtmlInputElement>() else {
++        return;
++    };
++    let handler: Box<dyn FnMut(web_sys::Event)> = Box::new(move |event: web_sys::Event| {
++        let target = event.target();
++        let input = target.and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok());
++        let Some(input) = input else {
++            return;
++        };
++        // The input is one use: the listener comes off once it answered.
++        input.set_onchange(None);
++        let Some(files) = input.files() else {
++            return;
++        };
++        let count = files.length();
++        let chat = chat.clone();
++        let sender = sender.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let mut picked: Vec<PickedFile> = Vec::new();
++            for index in 0..count {
++                let Some(file) = files.get(index) else {
++                    continue;
++                };
++                let name = file.name();
++                let mime = file.type_();
++                let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await
++                else {
++                    continue;
++                };
++                let Ok(buffer) = buffer.dyn_into::<js_sys::ArrayBuffer>() else {
++                    continue;
++                };
++                picked.push(PickedFile {
++                    name,
++                    mime,
++                    bytes: js_sys::Uint8Array::new(&buffer).to_vec(),
++                });
++            }
++            if !picked.is_empty() {
++                let _ = sender.send(Command::SendFilesBytes {
++                    chat,
++                    files: picked,
++                    view_once: false,
++                    caption: None,
++                    mentions: Vec::new(),
++                    quoting: None,
++                });
++            }
++        });
++    });
++    let listener = wasm_bindgen::closure::Closure::wrap(handler);
++    if input
++        .add_event_listener_with_callback("change", listener.as_ref().unchecked_ref())
++        .is_ok()
++    {
++        input.click();
++        // The listener outlives this call until the picker answered.
++        listener.forget();
++    }
++}
+-- 
+2.47.3
+
