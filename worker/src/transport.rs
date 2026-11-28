@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! WebSocket transport dialing WhatsApp directly from the Durable Object.
+//! WebSocket transport dialing `WhatsApp` directly from the Durable Object.
 
 use std::sync::Arc;
 
