@@ -52,11 +52,11 @@ jobs:
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           . "$HOME/.cargo/env"
-          rustup target add wasm32-unknown-unknown --toolchain stable
-          rustup component add rustfmt clippy
           pin=$(sed -n 's/^channel = "\(.*\)"/\1/p' source/vendor/zapfast/rust-toolchain.toml)
           rustup toolchain install "$pin" --profile minimal --component rustfmt --component clippy
           rustup target add wasm32-unknown-unknown --toolchain "$pin"
+          cd source
+          rustup toolchain install
           pip install --break-system-packages reuse
 
       - name: Verify the wasm patch series
@@ -106,10 +106,7 @@ jobs:
           apt-get install -y -qq git ca-certificates curl pkg-config libssl-dev bash build-essential clang
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           . "$HOME/.cargo/env"
-          rustup target add wasm32-unknown-unknown
-          rustup component add rustfmt clippy
           cargo install worker-build --version 0.9.0 --locked
-          rustc --version
           node --version
 
       - name: Checkout source
@@ -134,6 +131,14 @@ jobs:
           git -C vendor/zapfast checkout --quiet "$pin"
           git -C vendor/zapfast -c user.name='zapfast-web CI' -c user.email='ci@localhost' \
             am /"$(pwd)"/patches/*.patch
+
+      - name: Install the pinned toolchain
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source
+          rustup toolchain install
+          rustc --version
 
       - name: Install wasm-bindgen-cli
         run: |
