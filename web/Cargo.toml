@@ -24,6 +24,7 @@ web-sys = { version = "0.3", features = [
     "Window",
     "Document",
     "Element",
+    "DomRect",
     "DedicatedWorkerGlobalScope",
     "MessageEvent",
 ] }

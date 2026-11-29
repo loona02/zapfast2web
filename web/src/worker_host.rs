@@ -11,7 +11,7 @@ use zapfast::backend::wire::{WireCommand, WireEvent, decode};
 use zapfast::backend::{Backend, Command, PickedFile, Waker};
 use zapfast::paths::AppDirs;
 
-pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
+pub fn run() -> Result<(), wasm_bindgen::JsValue> {
     let scope = worker_scope()?;
     let dirs = AppDirs::discover();
     let waker = Waker::default();
@@ -32,72 +32,7 @@ pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
                 log::warn!("Unknown command");
                 return;
             };
-            sender.send(match command {
-                WireCommand::Reconnect => Command::Reconnect,
-                WireCommand::Unlink => Command::Unlink,
-                WireCommand::Shutdown => Command::Shutdown,
-                WireCommand::SendText { chat, text } => Command::SendText {
-                    chat,
-                    text,
-                    quoting: None,
-                    mentions: Vec::new(),
-                    preview: None,
-                },
-                WireCommand::MarkRead { chat, receipts } => Command::MarkRead { chat, receipts },
-                WireCommand::LoadChat { chat, before } => Command::LoadChat { chat, before },
-                WireCommand::SetPinned { chat, pinned } => Command::SetPinned(chat, pinned),
-                WireCommand::SetMuted { chat, until } => Command::SetMuted(chat, until),
-                WireCommand::Download {
-                    manual,
-                    card,
-                    chat,
-                    message,
-                } => Command::Download {
-                    manual,
-                    card,
-                    chat,
-                    message,
-                },
-                WireCommand::SendImage {
-                    chat,
-                    width,
-                    height,
-                    rgba,
-                    view_once,
-                    caption,
-                    mentions,
-                } => Command::SendImage {
-                    chat,
-                    width,
-                    height,
-                    rgba: decode(&rgba),
-                    view_once,
-                    caption,
-                    mentions,
-                    quoting: None,
-                },
-                WireCommand::SendFilesBytes {
-                    chat,
-                    files,
-                    view_once,
-                    caption,
-                    mentions,
-                } => Command::SendFilesBytes {
-                    chat,
-                    files: files
-                        .into_iter()
-                        .map(|file| PickedFile {
-                            name: file.name,
-                            mime: file.mime,
-                            bytes: decode(&file.data),
-                        })
-                        .collect(),
-                    view_once,
-                    caption,
-                    mentions,
-                    quoting: None,
-                },
-            });
+            sender.send(to_command(command));
         },
     );
     scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -119,6 +54,75 @@ pub async fn run() -> Result<(), wasm_bindgen::JsValue> {
     };
     wasm_bindgen_futures::spawn_local(drain);
     Ok(())
+}
+
+fn to_command(command: WireCommand) -> Command {
+    match command {
+        WireCommand::Reconnect => Command::Reconnect,
+        WireCommand::Unlink => Command::Unlink,
+        WireCommand::Shutdown => Command::Shutdown,
+        WireCommand::SendText { chat, text } => Command::SendText {
+            chat,
+            text,
+            quoting: None,
+            mentions: Vec::new(),
+            preview: None,
+        },
+        WireCommand::MarkRead { chat, receipts } => Command::MarkRead { chat, receipts },
+        WireCommand::LoadChat { chat, before } => Command::LoadChat { chat, before },
+        WireCommand::SetPinned { chat, pinned } => Command::SetPinned(chat, pinned),
+        WireCommand::SetMuted { chat, until } => Command::SetMuted(chat, until),
+        WireCommand::Download {
+            manual,
+            card,
+            chat,
+            message,
+        } => Command::Download {
+            manual,
+            card,
+            chat,
+            message,
+        },
+        WireCommand::SendImage {
+            chat,
+            width,
+            height,
+            rgba,
+            view_once,
+            caption,
+            mentions,
+        } => Command::SendImage {
+            chat,
+            width,
+            height,
+            rgba: decode(&rgba),
+            view_once,
+            caption,
+            mentions,
+            quoting: None,
+        },
+        WireCommand::SendFilesBytes {
+            chat,
+            files,
+            view_once,
+            caption,
+            mentions,
+        } => Command::SendFilesBytes {
+            chat,
+            files: files
+                .into_iter()
+                .map(|file| PickedFile {
+                    name: file.name,
+                    mime: file.mime,
+                    bytes: decode(&file.data),
+                })
+                .collect(),
+            view_once,
+            caption,
+            mentions,
+            quoting: None,
+        },
+    }
 }
 
 fn worker_scope() -> Result<web_sys::DedicatedWorkerGlobalScope, wasm_bindgen::JsValue> {

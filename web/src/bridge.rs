@@ -5,7 +5,7 @@
 use zapfast::backend;
 
 pub fn install(context: &egui::Context) {
-    bridge_impl(context)
+    bridge_impl(context);
 }
 
 #[cfg(target_family = "wasm")]
