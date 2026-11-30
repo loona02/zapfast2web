@@ -15,6 +15,10 @@ use crate::log::{self, Level, Once};
 // Bounds what a public URL can be made to move through this worker.
 const BODY_CAP: usize = 25 * 1024 * 1024;
 
+/// The largest envelope the proxy reads whole: 35 MiB, the plan's audit
+/// finding 5 cap. A longer one is refused unread.
+const ENVELOPE_CAP: usize = 35 * 1024 * 1024;
+
 // One line per refusal reason per isolate: a flood must not spend the day's
 // log allowance on a single reason.
 static REFUSED_TARGET: Once = Once::new();
@@ -22,6 +26,7 @@ static REFUSED_METHOD: Once = Once::new();
 static REFUSED_ENVELOPE: Once = Once::new();
 static REFUSED_BODY: Once = Once::new();
 static REFUSED_REQUEST_CAP: Once = Once::new();
+static REFUSED_LENGTH: Once = Once::new();
 static REFUSED_ANSWER_CAP: Once = Once::new();
 
 #[derive(Deserialize)]
@@ -45,6 +50,19 @@ struct ProxyResponse {
 /// 4xx on a refused destination, method, or cap; 502 when the upstream exchange fails.
 pub async fn forward(mut request: Request) -> Result<Response> {
     let started = worker::js_sys::Date::now();
+    // The door already refused an unauthenticated call before this point;
+    // the length is read off the header so an oversized envelope never
+    // spends the bandwidth of a read.
+    if let Ok(Some(length)) = request.headers().get("Content-Length") {
+        if envelope_over(&length) {
+            REFUSED_LENGTH.log(
+                Level::Warn,
+                "proxy",
+                "Refused a request, its envelope is over the length cap",
+            );
+            return error_json(413, "the request envelope is over the proxy's cap");
+        }
+    }
     let envelope = request.bytes().await?;
     let decoded: ProxyRequest = match serde_json::from_slice(&envelope) {
         Ok(decoded) => decoded,
@@ -157,11 +175,12 @@ async fn send(
                 "proxy",
                 &format!("{verb} {host} no answer in {:.0} ms", since(started)),
             );
-            return error_json(502, &format!("the proxy could not reach WhatsApp: {error}"))
-                .map(|response| ProxyResponse {
+            return error_json(502, &format!("the proxy could not reach WhatsApp: {error}")).map(
+                |response| ProxyResponse {
                     status: response.status_code(),
                     body: None,
-                });
+                },
+            );
         }
     };
     let status = response.status_code();
@@ -198,6 +217,14 @@ async fn send(
     })
 }
 
+/// Whether a `Content-Length` header value names an envelope the proxy
+/// refuses to read: unparsable or over the cap.
+fn envelope_over(length: &str) -> bool {
+    length
+        .parse::<usize>()
+        .is_ok_and(|length| length > ENVELOPE_CAP)
+}
+
 /// Milliseconds since `started`, a reading of the runtime's clock.
 fn since(started: f64) -> f64 {
     (worker::js_sys::Date::now() - started).max(0.0)
@@ -206,4 +233,17 @@ fn since(started: f64) -> f64 {
 fn error_json(status: u16, message: &str) -> Result<Response> {
     Response::from_json(&serde_json::json!({ "error": message }))
         .map(|response| response.with_status(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::envelope_over;
+
+    #[test]
+    fn a_length_over_the_cap_is_refused_unread() {
+        assert!(envelope_over("36700161"));
+        assert!(!envelope_over("36700160"));
+        assert!(!envelope_over("1024"));
+        assert!(!envelope_over("not a number"));
+    }
 }
