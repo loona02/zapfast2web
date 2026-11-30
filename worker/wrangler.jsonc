@@ -7,6 +7,10 @@
   "name": "zapfast-web",
   "main": "build/index.js",
   "compatibility_date": "2026-11-18",
+  // Without this block the Worker writes no logs to Workers Logs.
+  "observability": {
+    "enabled": true
+  },
   "assets": {
     "directory": "../web",
     "binding": "ASSETS",

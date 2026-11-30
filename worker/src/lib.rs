@@ -5,6 +5,7 @@
 use worker::{event, Context, Env, Request, Response, Result};
 
 mod allowlist;
+mod log;
 mod proxy;
 // The Durable Object's half implements whatsapp-rust's traits in their wasm
 // flavor, which only exists there. Gated, the rest of the worker builds for

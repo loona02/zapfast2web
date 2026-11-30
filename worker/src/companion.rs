@@ -12,7 +12,13 @@ use whatsapp_rust::types::events::Event;
 use whatsapp_rust::wacore::net::{HttpClient as _, HttpRequest};
 
 use crate::http::ObjectHttpClient;
+use crate::log::{self, Level, Once};
 use zapfast_companion_meta::{notice_of, Notice};
+
+// One line per isolate: a push target that keeps failing would otherwise
+// spend the day's log allowance on it.
+static ANSWERED: Once = Once::new();
+static UNREACHED: Once = Once::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -28,6 +34,20 @@ pub enum Link {
     Disconnected(String),
     /// The library could not start or link
     Failed(String),
+}
+
+impl Link {
+    /// What a log line says about a transition into this state.
+    fn log_line(&self) -> String {
+        match self {
+            Self::Starting => "starting".into(),
+            Self::Unlinked => "waiting for the phone".into(),
+            Self::Connecting => "linking".into(),
+            Self::Connected => "connected".into(),
+            Self::Disconnected(reason) => format!("dropped: {reason}"),
+            Self::Failed(error) => format!("failed: {error}"),
+        }
+    }
 }
 
 /// Where a push goes
@@ -66,8 +86,18 @@ impl Companion {
             return false;
         }
         self.started = true;
-        self.link = Some(Link::Starting);
+        self.reach(Link::Starting);
         true
+    }
+
+    /// Records the link state. Each change is one log line, and the QR is
+    /// never in it.
+    fn reach(&mut self, link: Link) {
+        if self.link.as_ref() == Some(&link) {
+            return;
+        }
+        log::info("companion", &format!("Link {}", link.log_line()));
+        self.link = Some(link);
     }
 
     /// Stores where the pushes go.
@@ -82,7 +112,7 @@ impl Companion {
 
     /// Records why the library could not start.
     pub fn link_failed(&mut self, error: String) {
-        self.link = Some(Link::Failed(error));
+        self.reach(Link::Failed(error));
     }
 
     /// How many browser pages are open on this object.
@@ -133,6 +163,8 @@ pub async fn spawn(companion: Rc<RefCell<Companion>>) -> Result<(), String> {
         .await
         .map_err(|error| format!("could not start WhatsApp: {error}"))?;
     let handle = bot.spawn();
+    // The handle stays for the object's life; dropping it here would stop
+    // the library's tasks.
     spawn_local(pump(companion, events, handle));
     Ok(())
 }
@@ -151,17 +183,18 @@ async fn pump(
                     whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX,
                     qr.code
                 ));
-                companion.link = Some(Link::Unlinked);
+                companion.reach(Link::Unlinked);
             }
             Event::PairSuccess(_) => {
-                companion.borrow_mut().link = Some(Link::Connecting);
+                companion.borrow_mut().reach(Link::Connecting);
             }
             Event::Connected(_) => {
-                companion.borrow_mut().link = Some(Link::Connected);
+                companion.borrow_mut().reach(Link::Connected);
             }
             Event::Disconnected(reason) => {
-                let mut companion = companion.borrow_mut();
-                companion.link = Some(Link::Disconnected(format!("{reason:?}")));
+                companion
+                    .borrow_mut()
+                    .reach(Link::Disconnected(format!("{reason:?}")));
             }
             Event::Messages(batch) => {
                 let (notices, push) = {
@@ -193,11 +226,18 @@ pub async fn dispatch(notices: Vec<Notice>, push: Option<Push>) {
         let request = HttpRequest::post(push.url.clone())
             .with_header("content-type", "application/json")
             .with_body(body);
-        if let Ok(answer) = ObjectHttpClient.execute(request).await {
-            let status = answer.status_code;
-            if !(200..300).contains(&status) {
-                worker::console_log!("the push target answered {status}");
+        match ObjectHttpClient.execute(request).await {
+            Ok(answer) if (200..300).contains(&answer.status_code) => {}
+            Ok(answer) => {
+                // An inline argument cannot reach into a field of a value.
+                let status = answer.status_code;
+                ANSWERED.log(
+                    Level::Warn,
+                    "companion",
+                    &format!("The push target answered {status}"),
+                );
             }
+            Err(_) => UNREACHED.log(Level::Warn, "companion", "Could not reach the push target"),
         }
     }
 }

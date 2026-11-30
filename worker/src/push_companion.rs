@@ -8,14 +8,20 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use worker::{
-    console_log, durable_object, wasm_bindgen, wasm_bindgen_futures, DurableObject, Env, Method,
-    Request, Response, Result, State, Url, WebSocket, WebSocketIncomingMessage, WebSocketPair,
+    durable_object, wasm_bindgen, wasm_bindgen_futures, DurableObject, Env, Method, Request,
+    Response, Result, State, Url, WebSocket, WebSocketIncomingMessage, WebSocketPair,
 };
 
 use crate::companion::{self, Companion, Link};
+use crate::log::{self, Level, Once};
 use crate::relay;
 
 const PRESENCE: &str = "presence";
+
+// One line per refusal reason per isolate: a flood must not spend the day's
+// log allowance on a single reason.
+static REFUSED_TARGET: Once = Once::new();
+static REFUSED_SESSIONS: Once = Once::new();
 
 #[durable_object]
 pub struct PushCompanion {
@@ -92,9 +98,19 @@ impl DurableObject for PushCompanion {
 impl PushCompanion {
     fn relay(&self, req: &Request) -> Result<Response> {
         let Some(target) = relay_target(req) else {
+            REFUSED_TARGET.log(
+                Level::Warn,
+                "relay",
+                "Refused a socket to a target outside WhatsApp",
+            );
             return Response::error("the relay only opens WhatsApp endpoints", 403);
         };
         let Some(slot) = relay::SessionSlot::take(&self.sessions) else {
+            REFUSED_SESSIONS.log(
+                Level::Warn,
+                "relay",
+                "Refused a socket, the session cap is reached",
+            );
             return Response::error("too many relay sessions, try again shortly", 429);
         };
         let WebSocketPair { client, server } = WebSocketPair::new()?;
@@ -161,7 +177,7 @@ impl PushCompanion {
             return;
         }
         if let Err(error) = self.state.storage().set_alarm(self.alarm_ms).await {
-            console_log!("could not arm the companion's alarm: {error}");
+            log::warn("companion", &format!("Could not arm the alarm: {error}"));
         }
     }
 

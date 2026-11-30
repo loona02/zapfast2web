@@ -53,22 +53,28 @@ pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
         Browser,
         Whatsapp,
     }
+    // Lines name the host only: the path and the query carry tokens.
+    let host = crate::log::host_of(target.as_str());
     let whatsapp = match dial(&target).await {
         Ok(whatsapp) => whatsapp,
         Err(error) => {
-            worker::console_warn!("the relay could not dial {}: {}", target, error);
+            crate::log::warn("relay", &format!("Could not dial {host}: {error}"));
             let _ = browser.close(Some(1011), Some("the relay could not dial WhatsApp"));
             return;
         }
     };
     if let Err(error) = whatsapp.accept() {
-        worker::console_warn!("the relay could not accept WhatsApp's socket: {error}");
+        crate::log::warn(
+            "relay",
+            &format!("Could not accept WhatsApp's socket: {error}"),
+        );
         let _ = browser.close(
             Some(1011),
             Some("the relay could not accept WhatsApp's socket"),
         );
         return;
     }
+    crate::log::info("relay", &format!("Session opened to {host}"));
 
     let browser_events = browser.events();
     let whatsapp_events = whatsapp.events();
@@ -78,7 +84,7 @@ pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
             whatsapp_events.map(|event| (Side::Whatsapp, event)),
         ),
         (Err(error), _) | (_, Err(error)) => {
-            worker::console_warn!("the relay could not read a socket: {error}");
+            crate::log::warn("relay", &format!("Could not read a socket: {error}"));
             let _ = browser.close(Some(1011), Some("the relay could not read a socket"));
             let _ = whatsapp.close(Some(1011), Some("the relay could not read a socket"));
             return;
@@ -112,7 +118,7 @@ pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
                 break;
             }
             Err(error) => {
-                worker::console_warn!("the relay's socket failed: {error}");
+                crate::log::warn("relay", &format!("A socket failed: {error}"));
                 let _ = browser.close(Some(1011), Some("the relay's socket failed"));
                 let _ = whatsapp.close(Some(1011), Some("the relay's socket failed"));
                 break;
