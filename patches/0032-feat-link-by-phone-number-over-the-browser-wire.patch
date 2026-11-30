@@ -1,0 +1,161 @@
+From afc36f79b05857342e7bd3d2fa89b51ae2582dda Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Mon, 30 Nov 2026 14:11:16 +0000
+Subject: [PATCH] feat: link by phone number over the browser wire
+
+The browser backend dropped PairWithPhone commands, so the client
+could only link by QR. The loop now asks the library for the code and
+reports it through the link status, next to the rotating QR.
+
+The wire variant is a struct variant: an internally tagged newtype
+variant cannot carry a String.
+---
+ src/backend_web.rs | 78 +++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 67 insertions(+), 11 deletions(-)
+
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index 3242eb0..32b7aee 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -19,6 +19,7 @@ use super::classify::{
+ use super::{Command, Event, LinkStatus, read_sync::ReadSync};
+ use crate::model::{Chat, ChatKind, Contact, Delivery, MediaState, MentionRef, Message};
+ use crate::time::Instant;
++use whatsapp_rust::pair_code::PairCodeOptions;
+ use whatsapp_rust::prelude::wa;
+ use whatsapp_rust::prelude::{MessageBuilderExt as _, MessageExt as _};
+ use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
+@@ -226,6 +227,7 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+             let wire = match command {
+                 Command::Reconnect => Some(wire::WireCommand::Reconnect),
+                 Command::Unlink => Some(wire::WireCommand::Unlink),
++                Command::PairWithPhone(phone) => Some(wire::WireCommand::PairWithPhone { phone }),
+                 Command::Shutdown => Some(wire::WireCommand::Shutdown),
+                 Command::SendText { chat, text, .. } => {
+                     Some(wire::WireCommand::SendText { chat, text })
+@@ -345,6 +347,11 @@ struct LoopState {
+     media: MediaCache,
+     /// Downloads already in flight; a click while one runs is a no-op.
+     downloads: std::collections::HashSet<(String, String, Option<usize>)>,
++    /// What the pairing screen shows, kept apart because the QR keeps
++    /// rotating while a code asked for by phone number is still pending.
++    qr: Option<String>,
++    pair_code: Option<String>,
++    pairing_phone: Option<String>,
+ }
+ 
+ impl LoopState {
+@@ -378,6 +385,9 @@ impl LoopState {
+             syncing: false,
+             media: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+             downloads: std::collections::HashSet::new(),
++            qr: None,
++            pair_code: None,
++            pairing_phone: None,
+         }
+     }
+ 
+@@ -387,6 +397,48 @@ impl LoopState {
+         }
+     }
+ 
++    fn unlinked(&self) -> LinkStatus {
++        LinkStatus::Unlinked {
++            qr: self.qr.clone(),
++            pair_code: self.pair_code.clone(),
++            pairing_phone: self.pairing_phone.clone(),
++        }
++    }
++
++    /// Asks WhatsApp for a linking code for `phone`. The answer comes
++    /// back as [`Command::PairCode`].
++    fn pair_with_phone(&mut self, client: Arc<whatsapp_rust::prelude::Client>, phone: String) {
++        self.pairing_phone = Some(phone.clone());
++        self.pair_code = None;
++        self.emit(Event::Link(self.unlinked()));
++        let commands = self.commands.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let result = client
++                .pair_with_code(PairCodeOptions {
++                    phone_number: phone,
++                    ..Default::default()
++                })
++                .await
++                .map_err(|error| error.to_string());
++            let _ = commands.send(Command::PairCode { result });
++        });
++    }
++
++    /// The library reports a failed phone-number request as an event too;
++    /// only the command's answer is handled here, so one failure shows once.
++    fn on_pair_code(&mut self, result: Result<String, String>) {
++        match result {
++            Ok(code) => self.pair_code = Some(code),
++            Err(error) => {
++                self.pairing_phone = None;
++                self.emit(Event::Error(format!(
++                    "Could not link by phone number: {error}"
++                )));
++            }
++        }
++        self.emit(Event::Link(self.unlinked()));
++    }
++
+     fn me(&self) -> String {
+         self.me_pn
+             .clone()
+@@ -2206,22 +2258,17 @@ async fn run(
+                     whatsapp_rust::types::events::Event::PairingQrCode(qr) => {
+                         // Opens the phone camera at Linked Devices; the
+                         // page's camera scans it too.
+-                        let qr = format!(
++                        state.qr = Some(format!(
+                             "{}{}",
+                             whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX,
+                             qr.code
+-                        );
+-                        status(
+-                            LinkStatus::Unlinked {
+-                                qr: Some(qr),
+-                                pair_code: None,
+-                                pairing_phone: None,
+-                            },
+-                            &events,
+-                            &waker,
+-                        );
++                        ));
++                        status(state.unlinked(), &events, &waker);
+                     }
+                     whatsapp_rust::types::events::Event::PairSuccess(pair) => {
++                        state.qr = None;
++                        state.pair_code = None;
++                        state.pairing_phone = None;
+                         state.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
+                         status(LinkStatus::Connecting, &events, &waker);
+                     }
+@@ -2269,6 +2316,12 @@ async fn run(
+                         // phone may still list an unconfirmed device.
+                         let _ = handle.client().logout().await;
+                     }
++                    Some(Command::PairWithPhone(phone)) => {
++                        state.pair_with_phone(handle.client(), phone);
++                    }
++                    Some(Command::PairCode { result }) => {
++                        state.on_pair_code(result);
++                    }
+                     Some(Command::SendText { chat, text, .. }) => {
+                         state.send_text(handle.client(), chat, text);
+                     }
+@@ -2752,6 +2805,9 @@ pub mod wire {
+         Reconnect,
+         Unlink,
+         Shutdown,
++        PairWithPhone {
++            phone: String,
++        },
+         SendText {
+             chat: String,
+             text: String,
+-- 
+2.47.3
+

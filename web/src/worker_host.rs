@@ -61,6 +61,7 @@ fn to_command(command: WireCommand) -> Command {
         WireCommand::Reconnect => Command::Reconnect,
         WireCommand::Unlink => Command::Unlink,
         WireCommand::Shutdown => Command::Shutdown,
+        WireCommand::PairWithPhone { phone } => Command::PairWithPhone(phone),
         WireCommand::SendText { chat, text } => Command::SendText {
             chat,
             text,
@@ -129,4 +130,24 @@ fn worker_scope() -> Result<web_sys::DedicatedWorkerGlobalScope, wasm_bindgen::J
     js_sys::global()
         .dyn_into::<web_sys::DedicatedWorkerGlobalScope>()
         .map_err(|_| "this WebAssembly is not running in a dedicated worker".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_command;
+    use wasm_bindgen_test::wasm_bindgen_test;
+    use zapfast::backend::Command;
+    use zapfast::backend::wire::WireCommand;
+
+    // The crate only builds for wasm, so this runs through wasm-bindgen-test.
+    #[wasm_bindgen_test]
+    fn a_pair_with_phone_command_carries_its_phone_number() {
+        let text = r#"{"type":"pair_with_phone","phone":"34600111222"}"#;
+        let command: WireCommand =
+            serde_json::from_str(text).expect("the wire carries the command");
+        assert!(matches!(
+            to_command(command),
+            Command::PairWithPhone(phone) if phone == "34600111222"
+        ));
+    }
 }
