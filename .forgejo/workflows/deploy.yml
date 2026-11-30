@@ -5,6 +5,11 @@
 # Repo secrets this workflow reads:
 #   CLOUDFLARE_API_TOKEN (required): token with "Workers Scripts Edit" and "Account Settings Read" permissions.
 #   CLOUDFLARE_ACCOUNT_ID (required): self explanatory, the target account id.
+# Repo variables this workflow reads:
+#   WORKER_NAME (optional): name of the worker to deploy to. Lowercased, with every run of
+#   other characters turned into a dash; the result must still be a valid name (letters, digits
+#   and dashes, at most 63 characters, no leading or trailing dash) or the run stops. Unset:
+#   the name in worker/wrangler.jsonc.
 
 name: deploy
 
@@ -89,7 +94,22 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER_NAME: ${{ vars.WORKER_NAME }}
         run: |
           set -euo pipefail
           cd source/worker
-          npx --yes wrangler@4.164.0 deploy
+          # An unset variable leaves the name in wrangler.jsonc to wrangler.
+          name=()
+          if [ -n "${WORKER_NAME:-}" ]; then
+            worker=$(printf '%s\n' "$WORKER_NAME" \
+              | tr '[:upper:]' '[:lower:]' \
+              | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//' \
+              | cut -c1-63 \
+              | sed -E 's/-+$//')
+            if ! printf '%s\n' "$worker" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+              echo "vars.WORKER_NAME does not name a worker once cleaned: '$WORKER_NAME'" >&2
+              exit 1
+            fi
+            name=(--name "$worker")
+          fi
+          npx --yes wrangler@4.164.0 deploy "${name[@]}"
