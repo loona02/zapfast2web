@@ -29,7 +29,7 @@ const ANON_PER_MINUTE: usize = 120;
 pub const ANON_BODY_CAP: usize = 1024;
 
 /// The gate state the object publishes for the Worker's isolates.
-#[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Default, serde::Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct Gate {
     /// The object's Ed25519 public key, base64url, the token verifier.
     #[serde(default)]

@@ -5,9 +5,13 @@
 use worker::{event, Context, Env, Request, Response, Result};
 
 mod allowlist;
+// The gate's pure halves: the token verify, the crypto and the registry run
+// on both targets, and the host unit tests cover them.
+mod crypto;
 mod gate;
 mod log;
 mod proxy;
+mod registry;
 // The instance door runs on both targets: its cache, limiter and token
 // checks are plain Rust, and the host unit tests cover them.
 mod door;
@@ -16,6 +20,8 @@ mod door;
 // the host too, where its unit tests run.
 #[cfg(target_family = "wasm")]
 mod companion;
+#[cfg(target_family = "wasm")]
+mod gate_guard;
 #[cfg(target_family = "wasm")]
 mod http;
 #[cfg(target_family = "wasm")]

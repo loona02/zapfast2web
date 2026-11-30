@@ -13,7 +13,9 @@ use worker::{
 };
 
 use crate::companion::{self, Companion, Link};
+use crate::gate_guard;
 use crate::log::{self, Level, Once};
+use crate::registry::{self, Registry};
 use crate::relay;
 
 const PRESENCE: &str = "presence";
@@ -33,6 +35,10 @@ pub struct PushCompanion {
     armed: Cell<bool>,
     /// Whether the push target was loaded from storage for this object's life.
     configured: Cell<bool>,
+    /// The gate: registry and key, loaded once per object life.
+    guard: RefCell<Option<Rc<gate_guard::Guard>>>,
+    /// Whether the gate was loaded (or its absence decided) for this life.
+    gated: Cell<bool>,
 }
 
 #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
@@ -50,13 +56,28 @@ impl DurableObject for PushCompanion {
             alarm_ms,
             armed: Cell::new(false),
             configured: Cell::new(false),
+            guard: RefCell::new(None),
+            gated: Cell::new(false),
         }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
         self.arm().await;
         self.configure().await;
-        match req.path().as_str() {
+        self.gate_load().await;
+        let path = req.path();
+        match path.as_str() {
+            "/internal/gate" => self.with_guard(gate_guard::Guard::gate),
+            "/api/claim" => self.claim(req).await,
+            "/api/join" => self.join(req).await,
+            "/api/session/challenge" | "/api/session" => self.session(req).await,
+            "/api/ws-ticket" => self.with_guard(|guard| guard.ticket(&req)),
+            "/api/devices" => self.with_guard(gate_guard::Guard::devices),
+            "/api/devices/invite" => self.devices_invite(&req),
+            "/api/devices/approve" => self.devices_approve(req).await,
+            "/api/devices/reject" => self.devices_reject("/api/devices/reject", req).await,
+            "/api/devices/reject-all" => self.devices_reject("/api/devices/reject-all", req).await,
+            "/api/devices/revoke" => self.devices_revoke(req).await,
             "/ws/relay" => self.relay(&req),
             "/ws/presence" => self.presence(),
             "/api/setup" => self.setup(req).await,
@@ -95,7 +116,126 @@ impl DurableObject for PushCompanion {
     }
 }
 
+/// The answer when no gate could be loaded: a `404`, like every refusal.
+fn none_gate() -> Result<Response> {
+    Response::empty().map(|response| response.with_status(404))
+}
+
 impl PushCompanion {
+    /// Loads the gate once per object life. A claimed instance reads the key
+    /// and the roster; an unclaimed one gets an empty registry and a fresh
+    /// key, so the first claim can enroll and write both.
+    async fn gate_load(&self) {
+        if self.gated.replace(true) {
+            return;
+        }
+        let stored = self
+            .state
+            .storage()
+            .get::<Vec<u8>>("gate_key")
+            .await
+            .ok()
+            .flatten();
+        let signing = if let Some(pkcs8) = stored {
+            match crate::crypto::Signing::from_pkcs8(&pkcs8) {
+                Ok(signing) => signing,
+                Err(reason) => {
+                    log::warn("gate", &format!("Could not read the stored key: {reason}"));
+                    let Some(signing) = crate::crypto::Signing::generate() else {
+                        return;
+                    };
+                    signing
+                }
+            }
+        } else {
+            let Some(signing) = crate::crypto::Signing::generate() else {
+                return;
+            };
+            signing
+        };
+        let devices = self
+            .state
+            .storage()
+            .get::<Vec<registry::Device>>("gate_devices")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        *self.guard.borrow_mut() = Some(Rc::new(gate_guard::Guard::loaded(
+            Registry::from_devices(devices),
+            signing,
+        )));
+    }
+
+    /// The gate as an `Rc`, taken for the async routes so no `Ref` is held
+    /// across an await point.
+    fn guard_rc(&self) -> Option<Rc<gate_guard::Guard>> {
+        let guard = self.guard.borrow();
+        let held = guard.as_ref()?;
+        Some(Rc::clone(held))
+    }
+
+    /// Runs a sync route on the loaded guard; no gate means 404.
+    fn with_guard(
+        &self,
+        route: impl FnOnce(&gate_guard::Guard) -> Result<Response>,
+    ) -> Result<Response> {
+        self.guard
+            .borrow()
+            .as_ref()
+            .map_or_else(none_gate, |guard| route(guard))
+    }
+
+    /// The owner routes with a body: invite, approve, reject, revoke.
+    fn devices_invite(&self, req: &Request) -> Result<Response> {
+        self.guard
+            .borrow()
+            .as_ref()
+            .map_or_else(none_gate, |guard| guard.invite(req))
+    }
+
+    async fn devices_approve(&self, req: Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        guard.approve(&self.state, req).await
+    }
+
+    async fn devices_reject(&self, path: &'static str, req: Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        guard.reject(path, req).await
+    }
+
+    async fn devices_revoke(&self, req: Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        guard.revoke(&self.state, req).await
+    }
+    async fn claim(&self, req: Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        guard.claim(req, &self.state).await
+    }
+
+    async fn join(&self, req: Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        guard.join(req).await
+    }
+
+    async fn session(&self, req: Request) -> Result<Response> {
+        let path = req.path();
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        guard.session(req, &path).await
+    }
+
     fn relay(&self, req: &Request) -> Result<Response> {
         let Some(target) = relay_target(req) else {
             REFUSED_TARGET.log(
