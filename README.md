@@ -23,6 +23,21 @@ wasm is built by CI and by the workflows, and a local build needs the steps
 below. Prebuilt binaries live exclusively in the GitHub mirror, which exists
 to feed the deploy button.
 
+## Deploying without a terminal
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/loona02/zapfast2web)
+
+The button opens Cloudflare's deploy page for the GitHub mirror. The mirror
+holds the prebuilt browser wasm, the prebuilt worker bundle and the root
+`wrangler.jsonc` the button needs, so no toolchain is installed on your side:
+authorize Cloudflare, name your worker, and the page deploys it. Once it
+finishes, the printed `workers.dev` URL is your instance; open it and scan
+the QR. The button form was chosen over the subdirectory form
+(`<mirror>/tree/main/worker`) on purpose: with a subdirectory Cloudflare
+treats that subdirectory as the repository root, and this repository's
+`worker/wrangler.jsonc` reads its assets from `../web`, which the
+subdirectory root cannot satisfy.
+
 ## Development setup
 
 Requirements: git, Rust 1.91 or newer (`rustup` installs it), the
@@ -61,7 +76,7 @@ You should see the placeholder page at `/`, a `{"error": "not implemented"}`
 JSON reply from `/api/setup`, and a WebSocket upgrade on `/ws/presence`.
 Stop it with Ctrl-C.
 
-## Deploying
+## Deploying from a terminal
 
     cd worker
     npx wrangler login
