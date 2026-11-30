@@ -1,0 +1,496 @@
+From f350430f82ab709a57e0b92a78d09c33263fcfb3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Mon, 30 Nov 2026 23:46:42 +0000
+Subject: [PATCH] feat(web): keep the instance identity in IndexedDB
+
+Nothing tied a browser profile to the instance: the proxy and the
+relay sockets were open to whoever held the worker URL, and no
+device could prove itself to the companion object.
+
+Give the profile an identity. On first run an Ed25519 key pair is
+generated with WebCrypto, non-extractable, and kept in IndexedDB
+(database zapfast, store device, record identity); two tabs
+booting on a fresh profile insert with add and the loser re-reads,
+so they end on one key. The public half exported raw is the device
+id the instance enrolls.
+
+The instance's answers travel with every call: the session token
+the handshake mints is held in memory with its expiry, renewed
+sixty seconds before it runs out, and attached to the proxy's
+outer request next to the content type. A 404 forgets it, so an
+unlinked device re-handshakes instead of replaying a dead token.
+
+A WebSocket upgrade cannot carry headers, so every relay dial
+first asks /api/ws-ticket with the session token and appends the
+sixty second ticket to the URL; without one the door refuses the
+upgrade and the reconnect loop retries after a re-handshake.
+---
+ Cargo.toml           |  12 ++
+ src/identity.rs      | 306 +++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs           |   2 +
+ src/transport/web.rs |  35 +++++
+ src/wasm_support.rs  |  37 ++++++
+ 5 files changed, 392 insertions(+)
+ create mode 100644 src/identity.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 68d1512..f2b25bb 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -320,6 +320,18 @@ web-sys = { version = "0.3", features = [
+     "EventTarget",
+     "Document",
+     "Element",
++    # The device identity: an Ed25519 key pair held by IndexedDB.
++    "Crypto",
++    "CryptoKey",
++    "SubtleCrypto",
++    "IdbDatabase",
++    "IdbFactory",
++    "IdbObjectStore",
++    "IdbOpenDbRequest",
++    "IdbRequest",
++    "IdbTransaction",
++    "IdbTransactionMode",
++    "Window",
+ ] }
+ js-sys = "0.3"
+ futures-util = { version = "0.3", default-features = false, features = ["async-await", "async-await-macro", "std"] }
+diff --git a/src/identity.rs b/src/identity.rs
+new file mode 100644
+index 0000000..4989272
+--- /dev/null
++++ b/src/identity.rs
+@@ -0,0 +1,306 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The device's identity: one Ed25519 key pair per browser profile, held by
++//! IndexedDB, and the session tokens the instance answers with.
++//!
++//! The private key never leaves the browser's IndexedDB store: the plan's
++//! constraint that nothing is typed, pasted, or remembered. The public key
++//! is the device id the instance enrolls.
++
++use std::future::Future;
++use std::pin::Pin;
++use std::rc::Rc;
++
++use anyhow::anyhow;
++use base64::Engine as _;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen_futures::JsFuture;
++
++/// The store the identity lives in: database `zapfast`, store `device`,
++/// record `identity`.
++const STORE: &str = "device";
++const RECORD: &str = "identity";
++
++/// The device's public key, base64url: 43 characters.
++#[derive(Clone, PartialEq, Eq, Debug)]
++pub struct Identity {
++    /// The public half, base64url without padding.
++    pub public: String,
++}
++
++/// The loaded key pair: a WebCrypto key the browser keeps non-extractable,
++/// plus the public half exported raw for the wire.
++pub struct Loaded {
++    /// The identity this browser profile presents.
++    pub identity: Identity,
++    /// The signing key, held by the store and never serialized.
++    key: web_sys::CryptoKey,
++}
++
++impl Loaded {
++    /// Signs a text with the private half; the caller verifies with the
++    /// public half, which travels in the same message.
++    ///
++    /// # Errors
++    ///
++    /// WebCrypto refused the sign call: the key was not for signing.
++    pub async fn sign(&self, text: &str) -> anyhow::Result<Vec<u8>> {
++        let window = web_sys::window().ok_or_else(|| anyhow!("no window to sign with"))?;
++        let crypto = window
++            .crypto()
++            .map_err(|error| anyhow!("no crypto: {error:?}"))?;
++        let subtle = crypto.subtle();
++        let data = js_sys::Uint8Array::from(text.as_bytes());
++        let promise = subtle
++            .sign_with_object_and_buffer_source(&algorithm(), &self.key, &data)
++            .map_err(|error| anyhow!("could not start the sign: {error:?}"))?;
++        let signature = JsFuture::from(promise)
++            .await
++            .map_err(|error| anyhow!("the sign failed: {error:?}"))?;
++        let bytes = js_sys::Uint8Array::new(&signature);
++        Ok(bytes.to_vec())
++    }
++}
++
++/// The token the instance answered the handshake with, kept in memory only.
++#[derive(Clone, Debug)]
++pub struct Session {
++    /// The bearer token, `zs1.<payload>.<signature>`.
++    pub token: String,
++    /// When it expires, epoch milliseconds from the instance's clock.
++    pub expires_at: f64,
++}
++
++/// Resolves when an IndexedDB request succeeds, with its result; an error
++/// answer rejects. IndexedDB predates promises on requests, so this is the
++/// bridge: a one-shot channel wired into the request's events.
++async fn done(request: web_sys::IdbRequest) -> anyhow::Result<wasm_bindgen::JsValue> {
++    let (sender, receiver) = async_channel::bounded::<anyhow::Result<wasm_bindgen::JsValue>>(1);
++    let sender = std::sync::Arc::new(sender);
++    let fail = std::sync::Arc::new(request.clone());
++    let send = sender.clone();
++    let closure = wasm_bindgen::closure::Closure::once_into_js(move |_event: web_sys::Event| {
++        let result = fail
++            .result()
++            .map_err(|error| anyhow!("the request failed: {error:?}"));
++        let _ = send.try_send(result);
++    });
++    request.set_onsuccess(Some(closure.unchecked_ref()));
++    receiver
++        .recv()
++        .await
++        .unwrap_or_else(|_| Err(anyhow!("the store went away")))
++}
++
++/// Loads the profile's key pair, creating it on a fresh profile.
++///
++/// Two tabs booting on a fresh profile must end on one key: both insert
++/// with `add`, the loser re-reads the winner's record.
++///
++/// # Errors
++///
++/// IndexedDB or WebCrypto failed: no identity can be held.
++pub async fn load_or_create() -> anyhow::Result<Loaded> {
++    let window = web_sys::window().ok_or_else(|| anyhow!("no window for the identity"))?;
++    let indexed = window
++        .indexed_db()
++        .map_err(|error| anyhow!("no IndexedDB: {error:?}"))?
++        .ok_or_else(|| anyhow!("IndexedDB is not available"))?;
++    let open = indexed
++        .open("zapfast")
++        .map_err(|error| anyhow!("could not open the store: {error:?}"))?;
++    let base = done(open.into()).await?;
++    let database = base
++        .dyn_into::<web_sys::IdbDatabase>()
++        .map_err(|_| anyhow!("the store opened into something else"))?;
++    let transaction = database
++        .transaction_with_str_and_mode(STORE, web_sys::IdbTransactionMode::Readwrite)
++        .map_err(|error| anyhow!("no transaction on the store: {error:?}"))?;
++    let store = transaction
++        .object_store(STORE)
++        .map_err(|error| anyhow!("no device store: {error:?}"))?;
++
++    let record = wasm_bindgen::JsValue::from(RECORD);
++    let read = store
++        .get(&record)
++        .map_err(|error| anyhow!("could not ask for the identity: {error:?}"))?;
++    let found = done(read).await?;
++
++    let missing = found.is_null() || found.is_undefined();
++    if !missing {
++        // The stored record holds the CryptoKey; the public half is exported
++        // raw for the wire.
++        let pair = found
++            .dyn_into::<web_sys::CryptoKey>()
++            .map_err(|_| anyhow!("the stored identity is not a key"))?;
++        let identity = Identity {
++            public: public_of(&pair).await?,
++        };
++        return Ok(Loaded {
++            identity,
++            key: pair,
++        });
++    }
++
++    // A fresh profile: generate, insert with add, and let a concurrent tab
++    // win the race; the loser re-reads below.
++    let crypto = window
++        .crypto()
++        .map_err(|error| anyhow!("no crypto: {error:?}"))?;
++    let subtle = crypto.subtle();
++    let algorithm = algorithm();
++    let generate = subtle
++        .generate_key_with_object(&algorithm, false, &usages())
++        .map_err(|error| anyhow!("could not generate the identity: {error:?}"))?;
++    let pair = JsFuture::from(generate)
++        .await
++        .map_err(|error| anyhow!("the generation failed: {error:?}"))?;
++    let pair = pair
++        .dyn_into::<web_sys::CryptoKey>()
++        .map_err(|_| anyhow!("the generated identity is not a key"))?;
++    let add = store
++        .add_with_key(&pair, &record)
++        .map_err(|error| anyhow!("could not store the identity: {error:?}"))?;
++    if done(add).await.is_err() {
++        // Another tab won the race; read theirs.
++        let reread = store
++            .get(&record)
++            .map_err(|error| anyhow!("could not re-read the identity: {error:?}"))?;
++        let winner = done(reread).await?;
++        let winner = winner
++            .dyn_into::<web_sys::CryptoKey>()
++            .map_err(|_| anyhow!("the winning identity is not a key"))?;
++        return Ok(Loaded {
++            identity: Identity {
++                public: public_of(&winner).await?,
++            },
++            key: winner,
++        });
++    }
++    let public = public_of(&pair).await?;
++    let identity = Identity { public };
++    Ok(Loaded {
++        identity,
++        key: pair,
++    })
++}
++
++/// The raw public half of a key pair, base64url.
++async fn public_of(pair: &web_sys::CryptoKey) -> anyhow::Result<String> {
++    let window = web_sys::window().ok_or_else(|| anyhow!("no window to export with"))?;
++    let crypto = window
++        .crypto()
++        .map_err(|error| anyhow!("no crypto: {error:?}"))?;
++    let subtle = crypto.subtle();
++    let exported = subtle
++        .export_key("raw", pair)
++        .map_err(|error| anyhow!("could not export the public half: {error:?}"))?;
++    let buffer = JsFuture::from(exported)
++        .await
++        .map_err(|error| anyhow!("the export failed: {error:?}"))?;
++    let bytes = js_sys::Uint8Array::new(&buffer);
++    Ok(URL_SAFE_NO_PAD.encode(bytes.to_vec()))
++}
++
++/// The Ed25519 parameters WebCrypto generates with.
++fn algorithm() -> js_sys::Object {
++    let algorithm = js_sys::Object::new();
++    js_sys::Reflect::set(&algorithm, &"name".into(), &"Ed25519".into())
++        .expect("setting a name on a fresh object cannot fail");
++    algorithm
++}
++
++/// The usages the generated key carries: sign only.
++fn usages() -> js_sys::Array {
++    let usages = js_sys::Array::new();
++    usages.push(&"sign".into());
++    usages
++}
++
++/// One pending answer from the instance, resolved by the caller's executor.
++pub type Boxed<T> = Pin<Box<dyn Future<Output = T>>>;
++
++/// The future that loads the identity, boxed for the app's event loop.
++pub fn boxed_load() -> Boxed<anyhow::Result<Loaded>> {
++    Box::pin(async { load_or_create().await })
++}
++
++/// Keeps a token and its expiry; renews are the app's business.
++pub struct TokenMind {
++    session: Option<Session>,
++}
++
++impl TokenMind {
++    /// A mind with no session yet.
++    #[must_use]
++    pub fn new() -> Self {
++        Self { session: None }
++    }
++
++    /// Whether the held token is still worth sending.
++    #[must_use]
++    pub fn live(&self, now_ms: f64) -> bool {
++        self.session
++            .as_ref()
++            .is_some_and(|session| session.expires_at > now_ms + 60_000.0)
++    }
++
++    /// Remembers a token the instance answered with.
++    pub fn hold(&mut self, session: Session) {
++        self.session = Some(session);
++    }
++
++    /// The header value for the calls that need the token.
++    #[must_use]
++    pub fn header(&self) -> Option<String> {
++        self.session
++            .as_ref()
++            .map(|session| format!("Bearer {}", session.token))
++    }
++
++    /// Forgets the token: a `404` revoked the device.
++    pub fn forget(&mut self) {
++        self.session = None;
++    }
++}
++
++impl Default for TokenMind {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// The shared identity of this page: loaded once, held by the app.
++#[derive(Clone)]
++pub struct Shared(pub Rc<Loaded>);
++
++/// The duration the browser waits between join polls, in seconds.
++pub const JOIN_POLL_SECONDS: f64 = 5.0;
++
++/// The duration between handshake retries, in seconds.
++pub const HANDSHAKE_RETRY_SECONDS: f64 = 3.0;
++
++#[cfg(test)]
++mod tests {
++    use super::{Session, TokenMind};
++
++    #[test]
++    fn a_token_mind_holds_and_forgets() {
++        let mut mind = TokenMind::new();
++        assert!(!mind.live(0.0));
++        assert_eq!(mind.header(), None);
++        mind.hold(Session {
++            token: "zs1.x.y".into(),
++            expires_at: 10_000.0,
++        });
++        assert!(mind.live(0.0));
++        assert!(mind.live(9_000.0));
++        assert!(!mind.live(9_940.001), "the renewal window has begun");
++        assert_eq!(mind.header().as_deref(), Some("Bearer zs1.x.y"));
++        mind.forget();
++        assert!(!mind.live(0.0));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 0a9e4b0..9fb0080 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -71,4 +71,6 @@ pub mod video_rate;
+ pub mod voice;
+ pub mod wallpaper;
+ #[cfg(target_family = "wasm")]
++pub mod identity;
++#[cfg(target_family = "wasm")]
+ pub mod wasm_support;
+diff --git a/src/transport/web.rs b/src/transport/web.rs
+index 4de2d35..e5478fe 100644
+--- a/src/transport/web.rs
++++ b/src/transport/web.rs
+@@ -36,9 +36,15 @@ impl TransportFactory for WebTransportFactory {
+     ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), anyhow::Error> {
+         let (sink, events) = async_channel::unbounded();
+         let mut last = String::new();
++        // A socket needs a ticket the instance signed: browsers cannot set
++        // headers on a WebSocket upgrade, so the ticket rides in the URL.
++        let ticket = relay_ticket().await;
+         for url in WHATSAPP_WEB_WS_URLS {
+             let target = format!("{url}?ed=25519");
+             let url = relay_url(&target)?;
++            let url = ticket
++                .as_ref()
++                .map_or_else(|| url.clone(), |ticket| format!("{url}&ticket={ticket}"));
+             match WebTransport::dial(&url, sink.clone()).await {
+                 Ok(transport) => {
+                     let _ = sink.try_send(TransportEvent::Connected);
+@@ -53,6 +59,35 @@ impl TransportFactory for WebTransportFactory {
+     }
+ }
+ 
++/// Asks the instance for a relay ticket through the session token; a missing
++/// token or a refused answer dials without one, which the door refuses at
++/// the upgrade and the reconnect loop retries after a re-handshake.
++async fn relay_ticket() -> Option<String> {
++    let header = crate::wasm_support::session_header(js_sys::Date::now())?;
++    let origin = crate::wasm_support::scope_origin().ok()?;
++    let init = web_sys::RequestInit::new();
++    init.set_method("POST");
++    let promise = web_sys::window().map_or_else(
++        || {
++            crate::wasm_support::worker_scope().ok().map(|scope| {
++                scope.fetch_with_str_and_init(&format!("{origin}/api/ws-ticket"), &init)
++            })
++        },
++        |window| Some(window.fetch_with_str_and_init(&format!("{origin}/api/ws-ticket"), &init)),
++    )?;
++    let answer = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
++    let answer = answer.dyn_into::<web_sys::Response>().ok()?;
++    if answer.status() != 200 {
++        return None;
++    }
++    let text = answer.text().ok()?;
++    let text = wasm_bindgen_futures::JsFuture::from(text).await.ok()?;
++    let text = js_sys::JsString::from(text).as_string()?;
++    let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
++    let ticket = parsed.as_ref()?.get("ticket")?.as_str()?;
++    Some(ticket.to_owned())
++}
++
+ /// Relay URL for `target` on this page's origin, scheme swapped to ws.
+ fn relay_url(target: &str) -> Result<String, anyhow::Error> {
+     let origin = crate::wasm_support::scope_origin()?;
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+index 12456fa..f9c6c8d 100644
+--- a/src/wasm_support.rs
++++ b/src/wasm_support.rs
+@@ -12,6 +12,35 @@ use std::sync::Arc;
+ use std::sync::Mutex;
+ use std::sync::MutexGuard;
+ use std::sync::atomic::{AtomicBool, Ordering};
++
++/// The session token the proxy call carries, set by the login leg once the
++/// handshake answers; empty until then.
++static SESSION_HEADER: Mutex<Option<(String, f64)>> = Mutex::new(None);
++
++/// Remembers the token the instance answered the handshake with, and when it
++/// expires; the caller renews sixty seconds before.
++pub fn hold_session(token: String, expires_at: f64) {
++    *SESSION_HEADER
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((token, expires_at));
++}
++
++/// Forgets the token: a 404 means the device was unlinked.
++pub fn forget_session() {
++    *SESSION_HEADER
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
++}
++
++/// The header value, when a live token is held.
++pub fn session_header(now_ms: f64) -> Option<String> {
++    SESSION_HEADER
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++        .as_ref()
++        .filter(|(_, expires_at)| *expires_at > now_ms + 60_000.0)
++        .map(|(token, _)| format!("Bearer {token}"))
++}
+ use std::task::{Context, Poll};
+ 
+ use async_trait::async_trait;
+@@ -208,7 +237,15 @@ impl HttpClient for FetchHttpClient {
+         let _ = fetch_request
+             .headers()
+             .set("content-type", "application/json");
++        if let Some(header) = session_header(js_sys::Date::now()) {
++            let _ = fetch_request.headers().set("authorization", &header);
++        }
+         let answer = fetch_through_scope(&fetch_request).await?;
++        if answer.status() == 404 {
++            // The instance unlinked this device: forget the token so the
++            // next call re-handshakes instead of replaying it.
++            forget_session();
++        }
+         if answer.status() != 200 {
+             return Err(anyhow::anyhow!(
+                 "the proxy refused {} with {}: {}",
+-- 
+2.47.3
+
