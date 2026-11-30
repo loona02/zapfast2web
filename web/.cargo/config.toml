@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The crate only builds for wasm, so `cargo test --target wasm32-unknown-unknown`
+# hands the test binary to wasm-bindgen-test-runner, which runs it in Node, or in
+# Firefox when GECKODRIVER points at a driver.
+[target.wasm32-unknown-unknown]
+runner = "wasm-bindgen-test-runner"

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+// Test builds have no start function, so nothing reaches the app it starts.
+#![cfg_attr(test, allow(dead_code))]
+
 use wasm_bindgen::JsCast as _;
 use zapfast::app::{App, AppOptions};
 use zapfast::backend::Waker;
@@ -17,6 +20,7 @@ mod worker_host;
 /// # Errors
 ///
 /// When the page has no `#zapfast-canvas` element or when the application cannot start.
+#[cfg(not(test))]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub async fn start() -> Result<(), wasm_bindgen::JsValue> {
     zapfast::wasm_support::install_logger();
