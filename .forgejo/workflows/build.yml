@@ -178,6 +178,13 @@ jobs:
           cd source/worker/meta
           cargo test
 
+      - name: Test the worker's host side
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd source/worker
+          cargo test --lib
+
       - name: Build and wrangler dry-run
         run: |
           set -euo pipefail

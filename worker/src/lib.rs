@@ -5,12 +5,21 @@
 use worker::{event, Context, Env, Request, Response, Result};
 
 mod allowlist;
-mod companion;
-mod http;
 mod proxy;
+// The Durable Object's half implements whatsapp-rust's traits in their wasm
+// flavor, which only exists there. Gated, the rest of the worker builds for
+// the host too, where its unit tests run.
+#[cfg(target_family = "wasm")]
+mod companion;
+#[cfg(target_family = "wasm")]
+mod http;
+#[cfg(target_family = "wasm")]
 mod push_companion;
+#[cfg(target_family = "wasm")]
 mod relay;
+#[cfg(target_family = "wasm")]
 mod runtime;
+#[cfg(target_family = "wasm")]
 mod transport;
 
 #[event(fetch)]

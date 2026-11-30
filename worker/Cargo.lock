@@ -2187,6 +2187,7 @@ dependencies = [
  "js-sys",
  "serde",
  "serde_json",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

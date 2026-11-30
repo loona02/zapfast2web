@@ -43,8 +43,13 @@ pub async fn forward(mut request: Request) -> Result<Response> {
             )
         }
     };
-    let Some(target) = crate::allowlist::whatsapp_target(&decoded.url) else {
-        return error_json(403, "the proxy only opens WhatsApp endpoints");
+    let Some(target) = crate::allowlist::whatsapp_target(&decoded.url)
+        .or_else(|| crate::allowlist::version_probe_target(&decoded.url, &decoded.method))
+    else {
+        return error_json(
+            403,
+            "the proxy only opens WhatsApp endpoints and the version probe",
+        );
     };
     let method = match decoded.method.as_str() {
         "GET" => Method::Get,
