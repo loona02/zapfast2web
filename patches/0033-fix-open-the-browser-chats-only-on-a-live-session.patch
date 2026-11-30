@@ -1,0 +1,281 @@
+From 3a4fbfc4a5a2ccdc6336630f5fd81c64bb095510 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Loona=20Buckz=C3=B8?= <loona@noreply.codefloe.com>
+Date: Mon, 30 Nov 2026 18:44:05 +0000
+Subject: [PATCH] fix: open the browser chats only on a live session
+
+The link check treated Connecting and Disconnected as linked, so
+a refresh opened the chats area on a profile whose link was never
+confirmed, and the boot reported Connecting before the library
+had a session.
+
+In the browser the chats now open only once the phone confirmed
+the session. The confirmation survives later drops and retries
+and clears only on Unlinked and LoggedOut, so a live session that
+reconnects keeps its chats. The login card shown while dropped
+says that it is connecting, and the boot no longer reports
+Connecting on its own.
+
+The rule is unit tested natively.
+---
+ src/account.rs     | 125 +++++++++++++++++++++++++++++++++++++++++++++
+ src/app.rs         |  12 ++---
+ src/backend_web.rs |   1 -
+ src/ui/login.rs    |  38 +++++++++-----
+ 4 files changed, 153 insertions(+), 23 deletions(-)
+
+diff --git a/src/account.rs b/src/account.rs
+index 4a7b7ae..2dd3ed1 100644
+--- a/src/account.rs
++++ b/src/account.rs
+@@ -26,6 +26,10 @@ pub struct Account {
+     pub(crate) settings_dirty: bool,
+     pub backend: Backend,
+     pub link: LinkStatus,
++    /// Whether the phone confirmed this page's session. Until then the
++    /// browser keeps the login screen, see [`Account::is_linked`].
++    #[cfg(target_family = "wasm")]
++    pub session_confirmed: bool,
+     pub syncing: bool,
+     pub sync_percent: Option<u32>,
+     pub me: Option<String>,
+@@ -179,6 +183,8 @@ impl Account {
+             settings_dirty: false,
+             backend,
+             link: LinkStatus::Starting,
++            #[cfg(target_family = "wasm")]
++            session_confirmed: false,
+             syncing: false,
+             sync_percent: None,
+             me: None,
+@@ -305,6 +311,7 @@ impl Account {
+     }
+ 
+     /// Whether the device has linked data, including while offline.
++    #[cfg(not(target_family = "wasm"))]
+     pub fn is_linked(&self) -> bool {
+         matches!(
+             self.link,
+@@ -312,6 +319,22 @@ impl Account {
+         ) || (!self.chats.is_empty() && !matches!(self.link, LinkStatus::LoggedOut))
+     }
+ 
++    /// Whether the chats area may open. In the browser only a session the
++    /// phone confirmed counts: a profile that kept the keys of a failed link
++    /// reports a drop right after boot, and the chats it would show are
++    /// none. See [`session_open`].
++    #[cfg(target_family = "wasm")]
++    pub fn is_linked(&self) -> bool {
++        session_open(&self.link, self.session_confirmed)
++    }
++
++    /// Records what a link status means for the session flag behind
++    /// [`Self::is_linked`].
++    #[cfg(target_family = "wasm")]
++    pub fn note_link(&mut self, status: &LinkStatus) {
++        self.session_confirmed = session_confirmed_after(status, self.session_confirmed);
++    }
++
+     /// The taskbar count: unarchived, unmuted, unlocked chats that look
+     /// unread. WhatsApp counts chats here, not the messages inside them.
+     pub fn unread_chat_count(&self) -> u32 {
+@@ -398,3 +421,105 @@ fn resolve_wallpaper_path(dirs: &AccountDirs, settings: &mut AccountSettings) {
+         settings.wallpaper_image = None;
+     }
+ }
++
++/// The browser rule behind [`Account::is_linked`]: the chats open on a
++/// session the phone confirmed, and stay open through later drops.
++#[cfg(any(test, target_family = "wasm"))]
++fn session_open(link: &LinkStatus, session_confirmed: bool) -> bool {
++    match link {
++        LinkStatus::Connected => true,
++        LinkStatus::Disconnected { .. } => session_confirmed,
++        LinkStatus::Starting
++        | LinkStatus::Unlinked { .. }
++        | LinkStatus::Connecting
++        | LinkStatus::LoggedOut
++        | LinkStatus::Failed(_) => false,
++    }
++}
++
++/// The session flag after a link status: the phone's confirmation is kept
++/// through drops and retries, and only a new link starts over.
++#[cfg(any(test, target_family = "wasm"))]
++fn session_confirmed_after(status: &LinkStatus, session_confirmed: bool) -> bool {
++    match status {
++        LinkStatus::Connected => true,
++        LinkStatus::Unlinked { .. } | LinkStatus::LoggedOut => false,
++        _ => session_confirmed,
++    }
++}
++
++#[cfg(test)]
++mod session_tests {
++    use super::{session_confirmed_after, session_open};
++    use crate::backend::LinkStatus;
++
++    const DROPPED: &str = "ConnectionClosed";
++
++    #[test]
++    fn nothing_but_a_confirmed_session_opens_the_chats() {
++        for status in [
++            LinkStatus::Starting,
++            LinkStatus::Connecting,
++            LinkStatus::Unlinked {
++                qr: None,
++                pair_code: None,
++                pairing_phone: None,
++            },
++            LinkStatus::LoggedOut,
++            LinkStatus::Failed("Could not start WhatsApp".into()),
++        ] {
++            assert!(!session_open(&status, false), "{status:?}");
++            assert!(!session_open(&status, true), "{status:?}");
++        }
++    }
++
++    #[test]
++    fn a_drop_opens_the_chats_only_after_a_connection() {
++        let dropped = LinkStatus::Disconnected {
++            reason: DROPPED.into(),
++        };
++        assert!(
++            !session_open(&dropped, false),
++            "a profile that kept the keys of a failed link"
++        );
++        assert!(session_open(&dropped, true), "a live session reconnecting");
++        assert!(session_open(&LinkStatus::Connected, false));
++    }
++
++    #[test]
++    fn the_phone_confirms_the_session_once_and_a_new_link_starts_over() {
++        let mut confirmed = false;
++        for status in [
++            LinkStatus::Starting,
++            LinkStatus::Connecting,
++            LinkStatus::Disconnected {
++                reason: DROPPED.into(),
++            },
++        ] {
++            confirmed = session_confirmed_after(&status, confirmed);
++            assert!(!confirmed, "{status:?}");
++        }
++        confirmed = session_confirmed_after(&LinkStatus::Connected, confirmed);
++        assert!(confirmed);
++        for status in [
++            LinkStatus::Disconnected {
++                reason: DROPPED.into(),
++            },
++            LinkStatus::Connecting,
++            LinkStatus::Failed("Could not open the message archive".into()),
++        ] {
++            confirmed = session_confirmed_after(&status, confirmed);
++            assert!(confirmed, "{status:?} keeps the session");
++        }
++        for status in [
++            LinkStatus::Unlinked {
++                qr: Some("2@qr".into()),
++                pair_code: None,
++                pairing_phone: None,
++            },
++            LinkStatus::LoggedOut,
++        ] {
++            assert!(!session_confirmed_after(&status, true), "{status:?}");
++        }
++    }
++}
+diff --git a/src/app.rs b/src/app.rs
+index 00207b0..dd8b21d 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -2953,14 +2953,6 @@ impl App {
+         }
+     }
+ 
+-    /// Whether the device has linked data, including while offline.
+-    pub fn is_linked(&self) -> bool {
+-        matches!(
+-            self.link,
+-            LinkStatus::Connected | LinkStatus::Connecting | LinkStatus::Disconnected { .. }
+-        ) || (!self.chats.is_empty() && !matches!(self.link, LinkStatus::LoggedOut))
+-    }
+-
+     pub fn chat(&self, id: &str) -> Option<&Chat> {
+         self.chats.iter().find(|chat| chat.id == id)
+     }
+@@ -5318,6 +5310,10 @@ impl App {
+ 
+     /// Updates one account's link state, discarding its drafts when it is unlinked.
+     fn handle_link(&mut self, status: LinkStatus, live: bool) {
++        // In the browser this decides whether the login screen stays on,
++        // see `Account::is_linked`.
++        #[cfg(target_family = "wasm")]
++        self.note_link(&status);
+         // Only a drop after being connected is news; the startup sequence
+         // (Starting, Connecting, Connected) stays silent. An account that is
+         // not on screen is never announced.
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index 32b7aee..b84b357 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -2211,7 +2211,6 @@ async fn run(
+         }
+     };
+     let handle = bot.spawn();
+-    status(LinkStatus::Connecting, &events, &waker);
+ 
+     // Same sahpool as the session store. A locked archive stops the
+     // backend before it connects: history sync replays once, a
+diff --git a/src/ui/login.rs b/src/ui/login.rs
+index f9150b0..0148279 100644
+--- a/src/ui/login.rs
++++ b/src/ui/login.rs
+@@ -84,21 +84,31 @@ pub(super) fn card(
+ fn body(app: &mut App, ui: &mut egui::Ui) {
+     let palette = app.palette;
+     let locale = app.locale;
++    let connecting = |ui: &mut egui::Ui| {
++        busy(
++            ui,
++            palette.accent,
++            &crate::i18n::gettext(locale, "Connecting to WhatsApp…"),
++        )
++    };
++    let linked = |ui: &mut egui::Ui| {
++        busy(
++            ui,
++            palette.accent,
++            &crate::i18n::gettext(locale, "Linked. Waiting for your chats…"),
++        )
++    };
+     match app.link.clone() {
+-        LinkStatus::Starting | LinkStatus::Connecting => {
+-            busy(
+-                ui,
+-                palette.accent,
+-                &crate::i18n::gettext(locale, "Connecting to WhatsApp…"),
+-            );
+-        }
+-        LinkStatus::Connected | LinkStatus::Disconnected { .. } => {
+-            busy(
+-                ui,
+-                palette.accent,
+-                &crate::i18n::gettext(locale, "Linked. Waiting for your chats…"),
+-            );
+-        }
++        LinkStatus::Starting | LinkStatus::Connecting => connecting(ui),
++        // The browser keeps this card until the phone confirms a session
++        // (`Account::is_linked`), so a drop seen here ends none: the library
++        // is still working on the link.
++        #[cfg(target_family = "wasm")]
++        LinkStatus::Disconnected { .. } => connecting(ui),
++        #[cfg(not(target_family = "wasm"))]
++        LinkStatus::Connected | LinkStatus::Disconnected { .. } => linked(ui),
++        #[cfg(target_family = "wasm")]
++        LinkStatus::Connected => linked(ui),
+         LinkStatus::LoggedOut => {
+             theme::icon(ui, Icon::Smartphone, 28.0, palette.warning);
+             theme::paragraph(
+-- 
+2.47.3
+
