@@ -156,9 +156,11 @@ impl Registry {
     ///
     /// A device already pending gets its code again: the browser polls the
     /// join while it waits, and the code on its screen must not flicker
-    /// into a refusal between polls.
+    /// into a refusal between polls. An enrolled device is refused: once
+    /// the owner links it, its poll would otherwise file it as a new entry
+    /// with a new code.
     pub fn join(&mut self, id: &str, name: &str, ip: &str, now_ms: u64) -> Option<String> {
-        if !self.window_open(now_ms) || id.len() != 43 {
+        if !self.window_open(now_ms) || id.len() != 43 || self.enrolls(id) {
             return None;
         }
         if let Some(entry) = self.pending.iter().find(|entry| entry.id == id) {
@@ -425,6 +427,26 @@ mod tests {
             registry.join(&key(2), "laptop", "10.0.0.1", now + 1),
             Some(first)
         );
+    }
+
+    #[test]
+    fn an_enrolled_device_never_joins_again() {
+        let mut registry = Registry::from_devices(vec![super::Device {
+            id: key(1),
+            name: "first".into(),
+            at: 0,
+        }]);
+        let now = now_ms();
+        registry.invite(now);
+        let sas = registry
+            .join(&key(2), "laptop", "10.0.0.1", now)
+            .expect("joined");
+        assert!(registry.approve(&sas, now + 1).is_some(), "linked");
+        // The browser keeps polling the join for a few seconds after the
+        // approval: the device must not come back as a fresh entry.
+        assert_eq!(registry.join(&key(2), "laptop", "10.0.0.1", now + 5), None);
+        assert!(registry.pending().is_empty(), "nothing is pending");
+        assert!(registry.enrolls(&key(2)));
     }
 
     #[test]
