@@ -10,9 +10,9 @@
 //! the host unit tests hermetic.
 
 use std::cell::RefCell;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::Verifying;
 
@@ -288,7 +288,8 @@ pub fn presented(
     })
 }
 
-/// The current epoch in milliseconds; the clock every check shares.
+/// The current epoch in milliseconds; the clock every check shares. Read
+/// through `web_time`, which runs on the Worker as well as on the host.
 #[must_use]
 pub fn now_ms() -> u128 {
     SystemTime::now()

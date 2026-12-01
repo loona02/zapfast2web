@@ -21,6 +21,9 @@ serde_json = "1.0"
 worker = "0.9.0"
 base64 = "0.22"
 url = "2"
+# The clock of the modules built for the host too: std's there, the
+# runtime's on the Worker, where std has none and panics.
+web-time = "1"
 
 # Only the Durable Object's half needs these, and it only exists for wasm.
 # Left out of the host build, its unit tests do without the library.

@@ -7,13 +7,14 @@
 //!
 //! Both halves run in one place so the Worker's cache and the object's own
 //! checks agree on what a valid token is. `ring` provides the same code on
-//! the host (unit tests) and on `wasm32-unknown-unknown`.
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! the host (unit tests) and on `wasm32-unknown-unknown`, and so does
+//! `web_time` for the clock: `std` has none on that target and panics when
+//! asked.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519_PUBLIC_KEY_LEN};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// A session token lives 30 minutes; a socket ticket 60 seconds.
 pub const SESSION_MS: u64 = 30 * 60_000;
@@ -191,7 +192,8 @@ struct Claims {
 }
 
 /// The current epoch in milliseconds, truncated at `u64::MAX` by the world
-/// being older than that in milliseconds since the epoch.
+/// being older than that in milliseconds since the epoch. Read through
+/// `web_time`: the one clock that runs on the host and on the Worker both.
 #[must_use]
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -328,5 +330,37 @@ mod tests {
             assert!(signing.public().open_token(token, now).is_none());
         }
         assert!(Signing::from_pkcs8(b"not a key").is_err());
+    }
+
+    #[test]
+    fn the_shared_modules_read_no_clock_of_std() {
+        // `std`'s clock panics on the Worker's target, and these modules are
+        // compiled for both. The first deployed gate read it there and
+        // answered 500 on every route, so the clock stays on `web_time`.
+        let shared = [
+            ("allowlist.rs", include_str!("allowlist.rs")),
+            ("crypto.rs", include_str!("crypto.rs")),
+            ("door.rs", include_str!("door.rs")),
+            ("gate.rs", include_str!("gate.rs")),
+            ("log.rs", include_str!("log.rs")),
+            ("proxy.rs", include_str!("proxy.rs")),
+            ("push_target.rs", include_str!("push_target.rs")),
+            ("registry.rs", include_str!("registry.rs")),
+            ("sockets.rs", include_str!("sockets.rs")),
+        ];
+        // Joined at compile time, so this test's own text does not hold them.
+        let needles = [
+            concat!("use std", "::time::"),
+            concat!("std", "::time::SystemTime"),
+            concat!("std", "::time::Instant"),
+        ];
+        for (name, text) in shared {
+            for needle in needles {
+                assert!(
+                    !text.contains(needle),
+                    "{name} reads a clock of std, which panics on the Worker"
+                );
+            }
+        }
     }
 }
