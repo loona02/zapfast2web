@@ -1,0 +1,1208 @@
+From f26c5f63962c8becbbe84c4bfd75a3a625b36b13 Mon Sep 17 00:00:00 2001
+From: Z User <z@container>
+Date: Tue, 1 Dec 2026 04:15:45 +0000
+Subject: [PATCH] feat(web): list and unlink devices from settings
+
+The owner had no way to see which devices the instance links, let alone
+unlink one or open the window for another. The settings gain a Devices
+section, one row per enrolled device and "Link a device", and the
+linking window is a page of its own.
+
+The page shows the seconds left in the window, the entries waiting for
+a decision with their code, name and elapsed time, and Link, Reject and
+Reject all. The view refreshes every two seconds through a poll, and
+waits for each answer before asking again; an answer that stays out
+for ten seconds is asked for again.
+
+Every owner call runs off the backend loop and ends with a fresh read
+of GET /api/devices, so the view is what the instance holds, not what
+the browser hopes it holds. The instance answers every refusal with
+the same empty 404, so the call names the refusal in the toast: a
+lapsed token, an entry that is gone, or the last device.
+
+This device is found in the roster by its public key, held by the walk
+once it loads the identity. The last device stays linked and says so:
+with an empty roster nothing would be left to approve a newcomer.
+
+The desktop keeps the page out of its build, and its settings have no
+such section.
+
+Tests: the roster parses the instance's answer, the window counts its
+seconds, only a roster of one has a last device, the view asks on its
+count and waits for the answer, every call names its route and body,
+and each refusal its sentence.
+---
+ src/app.rs           |  58 ++++++++--
+ src/backend.rs       |   3 +
+ src/backend_web.rs   |  45 +++++++-
+ src/blocking.rs      |  22 ++++
+ src/model.rs         |  14 +++
+ src/pairing.rs       | 178 ++++++++++++++++++++++++++++++
+ src/pairing/owner.rs | 153 ++++++++++++++++++++++++++
+ src/pairing/web.rs   |   2 +
+ src/ui/devices.rs    | 254 +++++++++++++++++++++++++++++++++++++++++++
+ src/ui/keys.rs       |   2 +-
+ src/ui/mod.rs        |  10 +-
+ src/ui/rail.rs       |   2 +-
+ src/ui/settings.rs   |  66 ++++++++++-
+ src/wasm_support.rs  |  45 +++++++-
+ 14 files changed, 837 insertions(+), 17 deletions(-)
+ create mode 100644 src/pairing/owner.rs
+ create mode 100644 src/ui/devices.rs
+
+diff --git a/src/app.rs b/src/app.rs
+index b1f2e3d..336bcff 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -465,12 +465,15 @@ pub struct App {
+     pub settings: Settings,
+     /// The pairing walk's state for the login card, once the backend says.
+     pub pairing_state: Option<crate::pairing::PairingState>,
+-    /// The owner's pairing view: roster, pending entries, window deadline.
+-    pub gate_roster: Option<(
+-        Vec<crate::pairing::RosterDevice>,
+-        Vec<crate::pairing::PendingEntry>,
+-        u64,
+-    )>,
++    /// The owner's view of the instance: the roster, the pending
++    /// entries, and the window's deadline.
++    pub gate_roster: Option<crate::pairing::Roster>,
++    /// This device's own id in the roster, once the backend said it.
++    pub own_device: Option<String>,
++    /// When the view last asked the instance, and whether an answer is
++    /// still on its way: the view polls, and waits for each answer.
++    gate_polled_at: Option<std::time::Instant>,
++    gate_answer_pending: bool,
+     /// The push companion's QR and link state, for the settings view.
+     pub companion: Option<(Option<String>, String)>,
+     /// The name this device joins the instance with, edited on the card.
+@@ -1641,6 +1644,9 @@ impl App {
+             settings,
+             pairing_state: None,
+             gate_roster: None,
++            own_device: None,
++            gate_polled_at: None,
++            gate_answer_pending: false,
+             companion: None,
+             device_name: crate::pairing::default_device_name(),
+             locale,
+@@ -3976,8 +3982,15 @@ impl App {
+                 devices,
+                 pending,
+                 window_until,
++                me,
+             } => {
+-                self.gate_roster = Some((devices, pending, window_until));
++                self.gate_roster = Some(crate::pairing::Roster {
++                    devices,
++                    pending,
++                    window_until,
++                });
++                self.own_device = me;
++                self.gate_answer_pending = false;
+             }
+             Event::Companion { qr, state } => {
+                 self.companion = Some((qr, state));
+@@ -5184,6 +5197,9 @@ impl App {
+             }
+             Event::Error(message) => {
+                 self.sticker_import_pending = false;
++                // A refused gate call answers with an error: the view asks
++                // again on its own count.
++                self.gate_answer_pending = false;
+                 // The worker sends the English catalog key. `gettext` only
+                 // accepts a static key, so unknown errors stay as the worker
+                 // wrote them.
+@@ -7698,6 +7714,11 @@ impl App {
+             }
+             Action::Open(page) => {
+                 let opens_chats = page == Page::Chats;
++                // The devices page reads the instance's view as it opens.
++                if page == Page::Devices {
++                    self.gate_polled_at = None;
++                    self.gate_answer_pending = false;
++                }
+                 // Privacy can change on the phone at any time, and nothing
+                 // announces it: read it again whenever Settings opens.
+                 if page == Page::Settings && self.page != Page::Settings && self.is_connected() {
+@@ -10307,6 +10328,12 @@ impl App {
+             }
+             Action::Reconnect => self.backend.send(Command::Reconnect),
+             Action::PairName(name) => self.backend.send(Command::PairName(name)),
++            Action::GatePoll => self.gate_ask(Command::GatePoll),
++            Action::GateInvite => self.gate_ask(Command::GateInvite),
++            Action::GateApprove(sas) => self.gate_ask(Command::GateApprove(sas)),
++            Action::GateReject(sas) => self.gate_ask(Command::GateReject(sas)),
++            Action::GateRejectAll => self.gate_ask(Command::GateRejectAll),
++            Action::GateRevoke(id) => self.gate_ask(Command::GateRevoke(id)),
+             Action::StartOverArchive => {
+                 self.dialog = None;
+                 self.backend.send(Command::StartOverArchive);
+@@ -10623,6 +10650,23 @@ impl App {
+         }
+     }
+ 
++    /// Sends an owner operation to the backend: its answer is the view
++    /// or a refusal, and the view waits for it before asking again.
++    fn gate_ask(&mut self, command: Command) {
++        self.gate_polled_at = Some(std::time::Instant::now());
++        self.gate_answer_pending = true;
++        self.backend.send(command);
++    }
++
++    /// Asks the backend for the owner's view when the count says so; the
++    /// browser's pages poll, the desktop has nothing to ask.
++    #[cfg(target_family = "wasm")]
++    pub(crate) fn gate_poll_every(&mut self, every: std::time::Duration) {
++        if crate::pairing::poll_due(self.gate_polled_at, self.gate_answer_pending, every) {
++            self.gate_ask(Command::GatePoll);
++        }
++    }
++
+     pub fn toast_error(&mut self, message: impl Into<String>) {
+         let message = message.into();
+         let said = self.toast_said(&message);
+diff --git a/src/backend.rs b/src/backend.rs
+index c409741..5a9191d 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1333,6 +1333,9 @@ pub enum Event {
+         devices: Vec<crate::pairing::RosterDevice>,
+         pending: Vec<crate::pairing::PendingEntry>,
+         window_until: u64,
++        /// This device's own id in the roster, once its identity is
++        /// loaded: the entry the settings view calls "this device".
++        me: Option<String>,
+     },
+     /// The push companion's link state and QR, for the settings view.
+     Companion {
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index 71669d7..5388e1c 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -19,6 +19,7 @@ use super::classify::{
+ use super::{Command, Event, LinkStatus, read_sync::ReadSync};
+ use crate::model::{Chat, ChatKind, Contact, Delivery, MediaState, MentionRef, Message};
+ use crate::pairing::PairingState;
++use crate::pairing::owner;
+ use crate::pairing::web::{DeviceName, Stop, Walk};
+ use crate::time::Instant;
+ use whatsapp_rust::pair_code::PairCodeOptions;
+@@ -2204,6 +2205,36 @@ impl DownloadWriter for LimitedCursor {
+     }
+ }
+ 
++impl LoopState {
++    /// Runs an owner operation off the loop: the instance's answer comes
++    /// back as an event, with the view a successful change leaves behind.
++    fn gate(&self, call: owner::Call) {
++        let events = self.events.clone();
++        let waker = self.waker.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let event = match call.run().await {
++                Ok(roster) => Event::GateRoster {
++                    devices: roster.devices,
++                    pending: roster.pending,
++                    window_until: roster.window_until,
++                    me: crate::wasm_support::device_id(),
++                },
++                Err(owner::Problem::Refused(text)) => {
++                    log::warn!("The instance refused a gate call: {text}");
++                    Event::Error(text.to_owned())
++                }
++                Err(owner::Problem::Unreachable(error)) => {
++                    log::warn!("A gate call did not reach the instance: {error}");
++                    Event::Error(format!("Could not reach the instance: {error}"))
++                }
++            };
++            if events.send(event).is_ok() {
++                waker.wake();
++            }
++        });
++    }
++}
++
+ async fn run(
+     dirs: crate::paths::AccountDirs,
+     events: std::sync::mpsc::Sender<Event>,
+@@ -2417,6 +2448,12 @@ async fn run(
+                     Some(Command::PairName(name)) => {
+                         state.device_name.set(&name);
+                     }
++                    Some(Command::GatePoll) => state.gate(owner::Call::Poll),
++                    Some(Command::GateInvite) => state.gate(owner::Call::Invite),
++                    Some(Command::GateApprove(sas)) => state.gate(owner::Call::Approve(sas)),
++                    Some(Command::GateReject(sas)) => state.gate(owner::Call::Reject(sas)),
++                    Some(Command::GateRejectAll) => state.gate(owner::Call::RejectAll),
++                    Some(Command::GateRevoke(id)) => state.gate(owner::Call::Revoke(id)),
+                     Some(Command::Unlink) => {
+                         // Logged-out clears this side either way; the
+                         // phone may still list an unconfirmed device.
+@@ -2857,11 +2894,13 @@ pub mod wire {
+                     devices,
+                     pending,
+                     window_until,
++                    me,
+                 } => Some(Self::Gate {
+                     event: GateEvent::Roster {
+                         devices: devices.clone(),
+                         pending: pending.clone(),
+                         window_until: *window_until,
++                        me: me.clone(),
+                     },
+                 }),
+                 Event::Companion { qr, state } => Some(Self::Gate {
+@@ -2934,10 +2973,12 @@ pub mod wire {
+                         devices,
+                         pending,
+                         window_until,
++                        me,
+                     } => Event::GateRoster {
+                         devices,
+                         pending,
+                         window_until,
++                        me,
+                     },
+                     GateEvent::Companion { qr, state } => Event::Companion { qr, state },
+                     GateEvent::Refused => Event::Error(TOKEN_REFUSED.to_owned()),
+@@ -2977,11 +3018,13 @@ pub mod wire {
+     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+     #[serde(tag = "type", rename_all = "snake_case")]
+     pub enum GateEvent {
+-        /// The owner's view: roster, pending entries, window deadline.
++        /// The owner's view: roster, pending entries, window deadline,
++        /// and this device's own id among the roster.
+         Roster {
+             devices: Vec<crate::pairing::RosterDevice>,
+             pending: Vec<crate::pairing::PendingEntry>,
+             window_until: u64,
++            me: Option<String>,
+         },
+         /// The pairing walk's state, for the login card.
+         Pairing { state: crate::pairing::PairingState },
+diff --git a/src/blocking.rs b/src/blocking.rs
+index 9ea69eb..5f2bf53 100644
+--- a/src/blocking.rs
++++ b/src/blocking.rs
+@@ -33,6 +33,28 @@ pub(crate) fn localize_error(locale: crate::i18n::Locale, error: String) -> Stri
+         "Unblock this contact to call them." => {
+             crate::i18n::gettext(locale, "Unblock this contact to call them.").into_owned()
+         }
++        "The instance refused this device, link it again" => {
++            crate::i18n::gettext(locale, "The instance refused this device, link it again")
++                .into_owned()
++        }
++        "The instance did not link that device, its entry may be gone" => crate::i18n::gettext(
++            locale,
++            "The instance did not link that device, its entry may be gone",
++        )
++        .into_owned(),
++        "The instance did not reject that entry" => {
++            crate::i18n::gettext(locale, "The instance did not reject that entry").into_owned()
++        }
++        "The instance did not unlink that device, it is the last one" => crate::i18n::gettext(
++            locale,
++            "The instance did not unlink that device, it is the last one",
++        )
++        .into_owned(),
++        "Not linked to the instance yet, try again in a moment" => crate::i18n::gettext(
++            locale,
++            "Not linked to the instance yet, try again in a moment",
++        )
++        .into_owned(),
+         _ => error,
+     }
+ }
+diff --git a/src/model.rs b/src/model.rs
+index 9dcea59..21545eb 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -2028,6 +2028,8 @@ pub enum Page {
+     Calls,
+     Settings,
+     Wallpaper,
++    /// The instance's devices: linking another, and the pending entries.
++    Devices,
+ }
+ 
+ /// Which side of a call this account was on.
+@@ -3411,6 +3413,18 @@ pub enum Action {
+     Reconnect,
+     /// The name this device joins the instance with, changed on the card.
+     PairName(String),
++    /// Asks the backend for the owner's view of the instance's devices.
++    GatePoll,
++    /// Opens the instance's two-minute linking window.
++    GateInvite,
++    /// Links the pending device whose code matches.
++    GateApprove(String),
++    /// Rejects the pending entry whose code matches.
++    GateReject(String),
++    /// Rejects every pending entry and closes the window.
++    GateRejectAll,
++    /// Unlinks an enrolled device.
++    GateRevoke(String),
+     /// Sets aside an archive whose key is gone and links again.
+     StartOverArchive,
+     Quit,
+diff --git a/src/pairing.rs b/src/pairing.rs
+index 56c689f..e9af554 100644
+--- a/src/pairing.rs
++++ b/src/pairing.rs
+@@ -167,6 +167,85 @@ pub struct PendingEntry {
+     pub at: u64,
+ }
+ 
++/// The owner's view of the instance, as `GET /api/devices` answers it.
++#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Roster {
++    /// The enrolled devices, eight at most.
++    pub devices: Vec<RosterDevice>,
++    /// The entries waiting for the owner's decision: three at most, and
++    /// only while the window is open.
++    pub pending: Vec<PendingEntry>,
++    /// The window's deadline, epoch milliseconds. Zero when none was
++    /// opened, and behind the clock once it closed.
++    pub window_until: u64,
++}
++
++/// How often the owner's view asks the instance for its state.
++pub const OWNER_POLL_SECONDS: u64 = 2;
++
++impl Roster {
++    /// The seconds left in the window, rounded up; `None` when the window
++    /// is closed or past.
++    #[must_use]
++    pub fn window_left(&self, now_ms: u64) -> Option<u64> {
++        if self.window_until > now_ms {
++            return Some((self.window_until - now_ms).div_ceil(1000));
++        }
++        None
++    }
++
++    /// The device the owner has to keep: with an empty roster nothing
++    /// would be left to approve a newcomer. Only a roster of one has one.
++    #[must_use]
++    pub fn last_device(&self) -> Option<&RosterDevice> {
++        self.devices.first().filter(|_| self.devices.len() == 1)
++    }
++}
++
++/// Whole seconds since an epoch-millisecond stamp, for the owner's view.
++#[must_use]
++pub fn elapsed_seconds(since_ms: u64, now_ms: u64) -> u64 {
++    now_ms.saturating_sub(since_ms) / 1000
++}
++
++/// How long an answer may stay out before the view asks for it again.
++pub const ANSWER_STALE: std::time::Duration = std::time::Duration::from_secs(10);
++
++/// Whether the owner's view asks the instance now. It asks once `every`
++/// passed since its last ask, waits for the answer, and asks again when
++/// an answer stays out for [`ANSWER_STALE`].
++#[must_use]
++pub fn poll_due(
++    polled_at: Option<std::time::Instant>,
++    answer_pending: bool,
++    every: std::time::Duration,
++) -> bool {
++    let since = polled_at.map_or(every, |at| at.elapsed());
++    if answer_pending {
++        since >= ANSWER_STALE
++    } else {
++        since >= every
++    }
++}
++
++/// The clock the owner's view counts with: the browser's, or the
++/// system's on the desktop.
++#[must_use]
++pub fn now_ms() -> u64 {
++    #[cfg(target_family = "wasm")]
++    {
++        js_sys::Date::now().max(0.0) as u64
++    }
++    #[cfg(not(target_family = "wasm"))]
++    {
++        std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map_or(0, |since| {
++                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
++            })
++    }
++}
++
+ /// How the polls and retries pace themselves.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Pace {
+@@ -272,6 +351,8 @@ impl Pairing {
+     }
+ }
+ 
++/// The owner's side of the gate: the calls the settings view makes.
++pub mod owner;
+ /// The web half of the walk: the calls to the instance and their pacing.
+ #[cfg(target_family = "wasm")]
+ pub mod web;
+@@ -280,6 +361,103 @@ pub mod web;
+ mod tests {
+     use super::{Pace, Pairing, PairingState, Step, name_from_user_agent, trim_device_name};
+ 
++    #[test]
++    fn the_roster_parses_what_the_instance_answers() {
++        let answer = serde_json::json!({
++            "window_until": 1_700_000_000_000_u64,
++            "pending": [{
++                "sas": "1234-5678",
++                "name": "Firefox on Linux",
++                "at": 1_699_999_999_000_u64,
++            }],
++            "devices": [{
++                "id": "key-one",
++                "name": "first",
++                "at": 1_699_999_000_000_u64,
++            }],
++        });
++        let roster: super::Roster = serde_json::from_value(answer).expect("the answer parses");
++        assert_eq!(roster.devices.len(), 1);
++        assert_eq!(roster.devices[0].id, "key-one");
++        assert_eq!(roster.pending.len(), 1);
++        assert_eq!(roster.pending[0].sas, "1234-5678");
++        assert_eq!(roster.window_until, 1_700_000_000_000);
++        assert_eq!(roster.window_left(1_700_000_000_000 - 1), Some(1));
++    }
++
++    #[test]
++    fn the_window_counts_the_seconds_left() {
++        let mut roster = super::Roster::default();
++        assert_eq!(roster.window_left(1_000), None, "no window was opened");
++        roster.window_until = 120_000;
++        assert_eq!(roster.window_left(0), Some(120));
++        assert_eq!(roster.window_left(1), Some(120), "rounded up");
++        assert_eq!(roster.window_left(119_001), Some(1));
++        assert_eq!(roster.window_left(120_000), None, "closed on the deadline");
++        assert_eq!(roster.window_left(120_001), None);
++    }
++
++    #[test]
++    fn only_a_roster_of_one_has_a_last_device() {
++        let device = |id: &str| super::RosterDevice {
++            id: id.to_owned(),
++            name: id.to_owned(),
++            at: 0,
++        };
++        let mut roster = super::Roster::default();
++        assert!(roster.last_device().is_none(), "nothing to keep yet");
++        roster.devices.push(device("only"));
++        assert_eq!(
++            roster.last_device().map(|device| device.id.as_str()),
++            Some("only")
++        );
++        roster.devices.push(device("other"));
++        assert!(
++            roster.last_device().is_none(),
++            "with two devices, the owner may unlink either"
++        );
++    }
++
++    #[test]
++    fn elapsed_seconds_count_from_the_stamp() {
++        assert_eq!(super::elapsed_seconds(1_000, 61_999), 60);
++        assert_eq!(super::elapsed_seconds(5_000, 1_000), 0, "never negative");
++        assert!(super::now_ms() > 1_700_000_000_000, "epoch milliseconds");
++    }
++
++    #[test]
++    fn the_view_asks_on_its_count_and_waits_for_the_answer() {
++        use std::time::{Duration, Instant};
++        let now = Instant::now();
++        let every = Duration::from_secs(2);
++        assert!(super::poll_due(None, false, every), "never asked: ask now");
++        assert!(!super::poll_due(Some(now), false, every), "just asked");
++        assert!(
++            !super::poll_due(Some(now - Duration::from_secs(1)), false, every),
++            "the count has not passed"
++        );
++        assert!(
++            super::poll_due(Some(now - Duration::from_secs(2)), false, every),
++            "the count passed"
++        );
++        assert!(
++            !super::poll_due(Some(now - Duration::from_secs(2)), true, every),
++            "an answer is on its way"
++        );
++        assert!(
++            !super::poll_due(
++                Some(now - super::ANSWER_STALE + Duration::from_millis(100)),
++                true,
++                every
++            ),
++            "an answer may take a while"
++        );
++        assert!(
++            super::poll_due(Some(now - super::ANSWER_STALE), true, every),
++            "an answer that stayed out is asked for again"
++        );
++    }
++
+     #[test]
+     fn a_claim_enrolls_on_the_spot() {
+         let mut pairing = Pairing::new();
+diff --git a/src/pairing/owner.rs b/src/pairing/owner.rs
+new file mode 100644
+index 0000000..03a7659
+--- /dev/null
++++ b/src/pairing/owner.rs
+@@ -0,0 +1,153 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The owner's side of the gate: one call changes the instance's roster
++//! or window, and every call ends with a fresh read of the owner's view.
++
++/// One owner operation, as the backend loop runs it off the loop.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Call {
++    /// Reads the view: the roster, the pending entries, the window.
++    Poll,
++    /// Opens the two-minute window.
++    Invite,
++    /// Links the pending device whose code matches.
++    Approve(String),
++    /// Rejects the pending entry whose code matches.
++    Reject(String),
++    /// Rejects every entry and closes the window.
++    RejectAll,
++    /// Unlinks an enrolled device.
++    Revoke(String),
++}
++
++/// Why a call ended without a view.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Problem {
++    /// The instance refused, or the device holds no live token: the
++    /// English sentence says which, and the app translates the ones it
++    /// knows.
++    Refused(&'static str),
++    /// The instance could not be reached, or answered oddly.
++    Unreachable(String),
++}
++
++impl Call {
++    /// The change the call asks for, as a route and its body. A poll
++    /// changes nothing.
++    #[must_use]
++    pub fn change(&self) -> Option<(&'static str, serde_json::Value)> {
++        match self {
++            Self::Poll => None,
++            Self::Invite => Some(("/api/devices/invite", serde_json::json!({}))),
++            Self::Approve(sas) => Some(("/api/devices/approve", serde_json::json!({ "sas": sas }))),
++            Self::Reject(sas) => Some(("/api/devices/reject", serde_json::json!({ "sas": sas }))),
++            Self::RejectAll => Some(("/api/devices/reject-all", serde_json::json!({}))),
++            Self::Revoke(id) => Some(("/api/devices/revoke", serde_json::json!({ "id": id }))),
++        }
++    }
++
++    /// What a refusal says to the owner, in English: the instance answers
++    /// every refusal with the same empty `404`, so the call names it.
++    #[must_use]
++    pub fn refusal(&self) -> &'static str {
++        match self {
++            Self::Poll | Self::Invite => "The instance refused this device, link it again",
++            Self::Approve(_) => "The instance did not link that device, its entry may be gone",
++            Self::Reject(_) | Self::RejectAll => "The instance did not reject that entry",
++            Self::Revoke(_) => "The instance did not unlink that device, it is the last one",
++        }
++    }
++}
++
++#[cfg(target_family = "wasm")]
++use crate::pairing::Roster;
++
++#[cfg(target_family = "wasm")]
++impl Call {
++    /// Runs the call, then reads the view it leaves behind.
++    pub async fn run(&self) -> Result<Roster, Problem> {
++        if let Some((route, body)) = self.change() {
++            match crate::wasm_support::post_json(route, &body, true).await {
++                Ok(Some(_)) => {}
++                Ok(None) => return Err(Problem::Refused(self.refusal())),
++                Err(error) => return Err(problem(error)),
++            }
++        }
++        match crate::wasm_support::get_json("/api/devices").await {
++            Ok(Some(view)) => serde_json::from_value(view)
++                .map_err(|error| Problem::Unreachable(format!("the view did not parse: {error}"))),
++            Ok(None) => Err(Problem::Refused(self.refusal())),
++            Err(error) => Err(problem(error)),
++        }
++    }
++}
++
++/// A call that could not be made. A missing token means the device sits
++/// between two sessions, which passes; anything else is the instance not
++/// answering.
++#[cfg(target_family = "wasm")]
++fn problem(error: anyhow::Error) -> Problem {
++    if error.to_string() == crate::wasm_support::NO_TOKEN {
++        return Problem::Refused(NOT_LINKED_YET);
++    }
++    Problem::Unreachable(error.to_string())
++}
++
++/// The sentence of a call made without a live token.
++#[cfg(target_family = "wasm")]
++const NOT_LINKED_YET: &str = "Not linked to the instance yet, try again in a moment";
++
++#[cfg(test)]
++mod tests {
++    use super::Call;
++    use serde_json::json;
++
++    #[test]
++    fn a_poll_changes_nothing_and_every_other_call_names_its_route() {
++        assert_eq!(Call::Poll.change(), None);
++        let (route, body) = Call::Invite.change().expect("an invite changes the window");
++        assert_eq!(route, "/api/devices/invite");
++        assert_eq!(body, json!({}));
++        let (route, body) = Call::Approve("1234-5678".to_owned())
++            .change()
++            .expect("a change");
++        assert_eq!(route, "/api/devices/approve");
++        assert_eq!(body, json!({ "sas": "1234-5678" }));
++        let (route, body) = Call::Reject("1234-5678".to_owned())
++            .change()
++            .expect("a change");
++        assert_eq!(route, "/api/devices/reject");
++        assert_eq!(body, json!({ "sas": "1234-5678" }));
++        let (route, body) = Call::RejectAll.change().expect("a change");
++        assert_eq!(route, "/api/devices/reject-all");
++        assert_eq!(body, json!({}));
++        let (route, body) = Call::Revoke("device-key".to_owned())
++            .change()
++            .expect("a change");
++        assert_eq!(route, "/api/devices/revoke");
++        assert_eq!(body, json!({ "id": "device-key" }));
++    }
++
++    #[test]
++    fn a_refusal_is_named_by_what_was_asked() {
++        assert_eq!(
++            Call::Poll.refusal(),
++            "The instance refused this device, link it again"
++        );
++        assert_eq!(Call::Invite.refusal(), Call::Poll.refusal());
++        assert_eq!(
++            Call::Approve(String::new()).refusal(),
++            "The instance did not link that device, its entry may be gone"
++        );
++        assert_eq!(
++            Call::Reject(String::new()).refusal(),
++            Call::RejectAll.refusal()
++        );
++        assert_eq!(
++            Call::Revoke(String::new()).refusal(),
++            "The instance did not unlink that device, it is the last one"
++        );
++    }
++}
+diff --git a/src/pairing/web.rs b/src/pairing/web.rs
+index b1eb8c5..5c117ef 100644
+--- a/src/pairing/web.rs
++++ b/src/pairing/web.rs
+@@ -146,6 +146,8 @@ impl Walk {
+                 return;
+             }
+         };
++        // The settings view finds this device in the roster by this key.
++        wasm_support::hold_device_id(&identity.identity.public);
+         // A device enrolled earlier starts at once.
+         match self.handshake_until_settled(&identity).await {
+             Handshake::Live => {
+diff --git a/src/ui/devices.rs b/src/ui/devices.rs
+new file mode 100644
+index 0000000..da09aaa
+--- /dev/null
++++ b/src/ui/devices.rs
+@@ -0,0 +1,254 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The instance's devices: the two-minute window with the entries waiting
++//! for a decision, and the devices already linked.
++
++use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2, vec2};
++
++use crate::app::App;
++use crate::i18n::Locale;
++use crate::i18n::gettext;
++use crate::model::{Action, Page};
++use crate::pairing::{self, Roster};
++use crate::theme::{self, Icon, Palette};
++
++/// Widest the column grows, as the settings column.
++const COLUMN_WIDTH: f32 = 640.0;
++/// Least space beside the column.
++const SIDE_MARGIN: f32 = 32.0;
++/// Space above the column.
++const TOP_MARGIN: f32 = 24.0;
++
++/// The devices page: back to the settings, the window's state, the entries
++/// waiting for a decision, and the linked devices.
++pub fn show(app: &mut App, ui: &mut egui::Ui) {
++    super::banner(app, ui);
++    // The countdown and the entries move on their own: the view asks the
++    // instance every two seconds, and the page repaints every second.
++    app.gate_poll_every(std::time::Duration::from_secs(pairing::OWNER_POLL_SECONDS));
++    ui.ctx()
++        .request_repaint_after(std::time::Duration::from_secs(1));
++    let palette = app.palette;
++    let locale = app.locale;
++    egui::ScrollArea::vertical()
++        .id_salt("devices")
++        .auto_shrink([false, false])
++        .show(ui, |ui| {
++            let full = ui.available_width();
++            let width = (full - 2.0 * SIDE_MARGIN).clamp(0.0, COLUMN_WIDTH);
++            let column = egui::Rect::from_min_size(
++                ui.cursor().min + Vec2::new((full - width) / 2.0, TOP_MARGIN),
++                vec2(width, ui.available_height()),
++            );
++            ui.scope_builder(
++                egui::UiBuilder::new()
++                    .max_rect(column)
++                    .layout(Layout::top_down(Align::Min)),
++                |ui| {
++                    ui.set_width(width);
++                    ui.horizontal(|ui| {
++                        if theme::icon_button(
++                            ui,
++                            Icon::ArrowLeft,
++                            20.0,
++                            palette.secondary,
++                            palette.text,
++                            &gettext(locale, "Back to settings"),
++                        )
++                        .clicked()
++                        {
++                            app.actions.push(Action::Open(Page::Settings));
++                        }
++                        theme::text(
++                            ui,
++                            gettext(locale, "Devices"),
++                            theme::bold(24.0),
++                            palette.text,
++                        );
++                    });
++                    ui.add_space(18.0);
++                    let roster = app.gate_roster.clone();
++                    let Some(roster) = roster else {
++                        // The instance has not answered yet: the first read
++                        // is on its way.
++                        super::login::busy(
++                            ui,
++                            palette.secondary,
++                            &gettext(locale, "Asking the instance…"),
++                        );
++                        return;
++                    };
++                    window(app, ui, &roster);
++                    ui.add_space(12.0);
++                    pending(app, ui, &roster);
++                    ui.add_space(12.0);
++                    enrolled(app, ui, &roster);
++                },
++            );
++            ui.add_space(TOP_MARGIN);
++        });
++}
++
++/// The window's state, and the way to open it.
++fn window(app: &mut App, ui: &mut egui::Ui, roster: &Roster) {
++    let palette = app.palette;
++    let locale = app.locale;
++    let left = roster.window_left(pairing::now_ms());
++    card(ui, &palette, |ui| {
++        ui.set_width(ui.available_width());
++        ui.horizontal(|ui| {
++            theme::text(
++                ui,
++                gettext(locale, "Link a device"),
++                theme::semibold(15.0),
++                palette.text,
++            );
++            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++                if let Some(left) = left {
++                    let count =
++                        gettext(locale, "{seconds} s left").replace("{seconds}", &left.to_string());
++                    theme::text(ui, count, theme::medium(14.0), palette.secondary);
++                } else if theme::pill_button(
++                    ui,
++                    &palette,
++                    &gettext(locale, "Open the window"),
++                    true,
++                )
++                .clicked()
++                {
++                    app.actions.push(Action::GateInvite);
++                }
++            });
++        });
++        let hint = if left.is_some() {
++            gettext(
++                locale,
++                "On the new device, the card shows a code. Compare it with the entries below, then press Link.",
++            )
++        } else {
++            gettext(
++                locale,
++                "Opens a two-minute window. A new device shows its code only while the window is open.",
++            )
++        };
++        theme::paragraph(ui, hint, theme::regular(13.0), palette.secondary);
++    });
++}
++
++/// The entries waiting for a decision, three at most, and the way to
++/// refuse them all.
++fn pending(app: &mut App, ui: &mut egui::Ui, roster: &Roster) {
++    let palette = app.palette;
++    let locale = app.locale;
++    let now = pairing::now_ms();
++    for entry in &roster.pending {
++        let sas = entry.sas.clone();
++        let asked = gettext(locale, "Asked {seconds} s ago").replace(
++            "{seconds}",
++            &pairing::elapsed_seconds(entry.at, now).to_string(),
++        );
++        card(ui, &palette, |ui| {
++            ui.set_width(ui.available_width());
++            ui.horizontal(|ui| {
++                ui.vertical(|ui| {
++                    theme::text(ui, entry.name.as_str(), theme::semibold(14.0), palette.text);
++                    theme::text(ui, asked, theme::regular(12.5), palette.secondary);
++                });
++                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
++                    theme::text(ui, sas.as_str(), theme::bold(24.0), palette.text);
++                    ui.add_space(12.0);
++                    if theme::pill_button(ui, &palette, &gettext(locale, "Link"), true).clicked() {
++                        app.actions.push(Action::GateApprove(sas.clone()));
++                    }
++                    if theme::soft_button(ui, &palette, None, &gettext(locale, "Reject"), false)
++                        .clicked()
++                    {
++                        app.actions.push(Action::GateReject(sas));
++                    }
++                });
++            });
++        });
++        ui.add_space(8.0);
++    }
++    if !roster.pending.is_empty()
++        && theme::soft_button(ui, &palette, None, &gettext(locale, "Reject all"), false).clicked()
++    {
++        app.actions.push(Action::GateRejectAll);
++    }
++}
++
++/// The linked devices: this one among them, and the one that has to stay.
++fn enrolled(app: &mut App, ui: &mut egui::Ui, roster: &Roster) {
++    let palette = app.palette;
++    let locale = app.locale;
++    theme::text(
++        ui,
++        gettext(locale, "Linked devices"),
++        theme::bold(18.0),
++        palette.text,
++    );
++    ui.add_space(8.0);
++    for device in &roster.devices {
++        let own = app.own_device.as_deref() == Some(device.id.as_str());
++        let last = roster
++            .last_device()
++            .is_some_and(|only| only.id == device.id);
++        let name = if own {
++            gettext(locale, "This device").into_owned()
++        } else {
++            device.name.clone()
++        };
++        let id = device.id.clone();
++        super::widgets::setting_row(
++            ui,
++            &palette,
++            &name,
++            &device_description(locale, own, last),
++            |ui| {
++                // This device, and the one that has to stay, keep their link.
++                if own || last {
++                    return;
++                }
++                if theme::soft_button(
++                    ui,
++                    &palette,
++                    Some(Icon::Trash),
++                    &gettext(locale, "Unlink"),
++                    false,
++                )
++                .clicked()
++                {
++                    app.actions.push(Action::GateRevoke(id));
++                }
++            },
++        );
++    }
++}
++
++/// What the settings say of a device: whether it is this one, or the one
++/// that has to stay.
++pub(super) fn device_description(locale: Locale, own: bool, last: bool) -> String {
++    if own {
++        gettext(locale, "You are reading this on it.").into_owned()
++    } else if last {
++        gettext(
++            locale,
++            "The last linked device stays: without one, the instance could not be opened again.",
++        )
++        .into_owned()
++    } else {
++        gettext(locale, "Linked to this instance.").into_owned()
++    }
++}
++
++/// A card on the page, filled like the settings cards.
++fn card(ui: &mut egui::Ui, palette: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
++    Frame::new()
++        .fill(theme::blend(palette.panel, palette.surface, 0.5))
++        .stroke(Stroke::new(1.0, palette.outline))
++        .corner_radius(CornerRadius::same(theme::RADIUS + 2))
++        .inner_margin(Margin::symmetric(20, 14))
++        .show(ui, add_contents);
++}
+diff --git a/src/ui/keys.rs b/src/ui/keys.rs
+index 7531f83..82027a0 100644
+--- a/src/ui/keys.rs
++++ b/src/ui/keys.rs
+@@ -307,7 +307,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
+             } else {
+                 Action::CloseInfo
+             });
+-        } else if app.page == Page::Wallpaper {
++        } else if app.page == Page::Wallpaper || app.page == Page::Devices {
+             actions.push(Action::Open(Page::Settings));
+         } else if app.page == Page::Settings && !app.settings_search.is_empty() {
+             actions.push(Action::SearchSettings(String::new()));
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index e96c1f9..8b2b2b2 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -8,6 +8,8 @@ pub mod calls;
+ mod chat_export;
+ pub mod chats;
+ pub mod conversation;
++#[cfg(target_family = "wasm")]
++pub mod devices;
+ pub mod dialogs;
+ pub(crate) mod focus;
+ mod glass;
+@@ -137,7 +139,7 @@ fn list_pane_only(app: &App) -> bool {
+     match app.page {
+         Page::Chats => app.current_chat().is_none(),
+         Page::Calls => app.current_chat().is_none() || !app.call_picked(),
+-        Page::Settings | Page::Wallpaper => false,
++        Page::Settings | Page::Wallpaper | Page::Devices => false,
+     }
+ }
+ 
+@@ -198,6 +200,12 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
+                     calls::show(app, ui);
+                 }
+                 Page::Wallpaper => settings::wallpaper_show(app, ui),
++                #[cfg(target_family = "wasm")]
++                Page::Devices => devices::show(app, ui),
++                // The desktop never links devices: the page is the browser's,
++                // and nothing on the desktop opens it.
++                #[cfg(not(target_family = "wasm"))]
++                Page::Devices => settings::show(app, ui),
+             }
+         });
+     if let Some(region) = search_overlay {
+diff --git a/src/ui/rail.rs b/src/ui/rail.rs
+index 3cad962..3392ca2 100644
+--- a/src/ui/rail.rs
++++ b/src/ui/rail.rs
+@@ -80,7 +80,7 @@ impl Destination {
+             Self::Starred => app.page == Page::Chats && app.show_starred,
+             Self::Archived => chats && app.show_archived,
+             Self::Locked => chats && app.locked_folder_open(),
+-            Self::Settings => matches!(app.page, Page::Settings | Page::Wallpaper),
++            Self::Settings => matches!(app.page, Page::Settings | Page::Wallpaper | Page::Devices),
+         }
+     }
+ 
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 28987dc..0be93b2 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -213,6 +213,11 @@ impl Section {
+ 
+ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+     super::banner(app, ui);
++    // The devices section reads the instance's view when the settings
++    // open, and again when the view goes stale. The desktop has no such
++    // section, and nothing to ask.
++    #[cfg(target_family = "wasm")]
++    app.gate_poll_every(std::time::Duration::from_secs(30));
+     let palette = app.palette;
+     let locale = app.locale;
+     // The caption buttons ZapFast draws, beside the column's title row when
+@@ -904,16 +909,69 @@ fn sections(app: &App) -> Vec<Section> {
+         |ui, app| about(app, ui),
+     );
+ 
+-    vec![
++    let mut all = Vec::new();
++    all.extend([
+         appearance,
+         chats,
+         notifications,
+         privacy,
+         system,
+         account_section,
+-        files,
+-        about_section,
+-    ]
++    ]);
++    // The browser links devices through the instance; the desktop does not.
++    #[cfg(target_family = "wasm")]
++    all.extend(devices_section(app));
++    all.extend([files, about_section]);
++    all
++}
++
++/// The devices of the instance: one row each, and the way to link
++/// another. The desktop never pairs, so it builds no such section.
++#[cfg(target_family = "wasm")]
++fn devices_section(app: &App) -> Option<Section> {
++    let locale = app.locale;
++    let mut section = Section::new(translated(locale, "Devices"));
++    if let Some(roster) = app.gate_roster.as_ref() {
++        for device in &roster.devices {
++            let own = app.own_device.as_deref() == Some(device.id.as_str());
++            let last = roster
++                .last_device()
++                .is_some_and(|only| only.id == device.id);
++            let title = if own {
++                translated(locale, "This device")
++            } else {
++                Text::from(device.name.clone())
++            };
++            let description = super::devices::device_description(locale, own, last);
++            let id = device.id.clone();
++            section.row(title, description, move |ui, app| {
++                // This device, and the one that has to stay, keep their
++                // link: the instance refuses the unlink.
++                if own || last {
++                    return;
++                }
++                let unlink = crate::i18n::gettext(app.locale, "Unlink");
++                if theme::soft_button(ui, &app.palette, Some(Icon::Trash), &unlink, false).clicked()
++                {
++                    app.actions.push(Action::GateRevoke(id));
++                }
++            });
++        }
++    }
++    section.row(
++        translated(locale, "Link a device"),
++        translated(
++            locale,
++            "Opens a two-minute window; the new device shows a code to compare.",
++        ),
++        |ui, app| {
++            let open = crate::i18n::gettext(app.locale, "Open");
++            if theme::soft_button(ui, &app.palette, Some(Icon::Link), &open, false).clicked() {
++                app.actions.push(Action::Open(Page::Devices));
++            }
++        },
++    );
++    Some(section)
+ }
+ 
+ /// The app lock: a password, how long ZapFast may go unused, and the form
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+index c97e835..acafc8c 100644
+--- a/src/wasm_support.rs
++++ b/src/wasm_support.rs
+@@ -19,6 +19,14 @@ use crate::identity::{Session, TokenMind};
+ /// only; nothing is held until the device is enrolled.
+ static SESSION: Mutex<TokenMind> = Mutex::new(TokenMind::new());
+ 
++/// What a call without a live token fails with; the owner's calls read it
++/// to tell a lapsed token from an instance that does not answer.
++pub const NO_TOKEN: &str = "no live session token to send";
++
++/// This device's public key, base64url, once the walk loaded the
++/// identity: the roster entry the settings view calls "this device".
++static DEVICE_ID: Mutex<Option<String>> = Mutex::new(None);
++
+ /// Remembers the token the instance answered the handshake with.
+ pub fn hold_session(session: Session) {
+     lock(&SESSION).hold(session);
+@@ -29,6 +37,17 @@ pub fn forget_session() {
+     lock(&SESSION).forget();
+ }
+ 
++/// Remembers this device's public key, the id the instance lists it by.
++pub fn hold_device_id(public: &str) {
++    *lock(&DEVICE_ID) = Some(public.to_owned());
++}
++
++/// This device's public key, once the walk loaded the identity.
++#[must_use]
++pub fn device_id() -> Option<String> {
++    lock(&DEVICE_ID).clone()
++}
++
+ /// The header value, when a live token is held: one with more than a
+ /// minute left, so a call made now finishes before it lapses.
+ pub fn session_header(now_ms: f64) -> Option<String> {
+@@ -330,10 +349,32 @@ pub(crate) async fn post_json(
+         .map_err(|error| anyhow::anyhow!("could not build the request: {error:?}"))?;
+     let _ = request.headers().set("content-type", "application/json");
+     if auth {
+-        let header = session_header(js_sys::Date::now())
+-            .ok_or_else(|| anyhow::anyhow!("no live session token to send"))?;
++        let header =
++            session_header(js_sys::Date::now()).ok_or_else(|| anyhow::anyhow!(NO_TOKEN))?;
+         let _ = request.headers().set("authorization", &header);
+     }
++    answer_json(request, path).await
++}
++
++/// Reads from the instance with the session token, for the owner's view.
++/// The answer is `None` on a `404`, as for a post.
++pub(crate) async fn get_json(path: &str) -> anyhow::Result<Option<serde_json::Value>> {
++    let init = web_sys::RequestInit::new();
++    init.set_method("GET");
++    let url = format!("{}{path}", scope_origin()?);
++    let request = web_sys::Request::new_with_str_and_init(&url, &init)
++        .map_err(|error| anyhow::anyhow!("could not build the request: {error:?}"))?;
++    let header = session_header(js_sys::Date::now()).ok_or_else(|| anyhow::anyhow!(NO_TOKEN))?;
++    let _ = request.headers().set("authorization", &header);
++    answer_json(request, path).await
++}
++
++/// Sends a request and reads its JSON answer: `None` on the refusal's
++/// `404`, an error on anything else that is not a `200`.
++async fn answer_json(
++    request: web_sys::Request,
++    path: &str,
++) -> anyhow::Result<Option<serde_json::Value>> {
+     let answer = fetch_through_scope(&request).await?;
+     if answer.status() == 404 {
+         return Ok(None);
+-- 
+2.47.3
+
