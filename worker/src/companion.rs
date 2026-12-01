@@ -13,6 +13,7 @@ use whatsapp_rust::wacore::net::{HttpClient as _, HttpRequest};
 
 use crate::http::ObjectHttpClient;
 use crate::log::{self, Level, Once};
+use crate::push_target::Push;
 use zapfast_companion_meta::{notice_of, Notice};
 
 // One line per isolate: a push target that keeps failing would otherwise
@@ -48,13 +49,6 @@ impl Link {
             Self::Failed(error) => format!("failed: {error}"),
         }
     }
-}
-
-/// Where a push goes
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Push {
-    pub url: String,
-    pub topic: String,
 }
 
 /// The companion's own state, shared between the object's request handlers and the library's event pump.

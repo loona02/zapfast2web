@@ -14,6 +14,7 @@ mod crypto;
 mod gate;
 mod log;
 mod proxy;
+mod push_target;
 mod registry;
 // The instance door runs on both targets: its cache, limiter and token
 // checks are plain Rust, and the host unit tests cover them.

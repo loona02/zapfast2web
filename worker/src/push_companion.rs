@@ -24,6 +24,7 @@ const PRESENCE: &str = "presence";
 // log allowance on a single reason.
 static REFUSED_TARGET: Once = Once::new();
 static REFUSED_SESSIONS: Once = Once::new();
+static REFUSED_SETUP: Once = Once::new();
 
 #[durable_object]
 pub struct PushCompanion {
@@ -271,10 +272,41 @@ impl PushCompanion {
     async fn setup(&self, req: Request) -> Result<Response> {
         let mut req = req;
         if req.method() == Method::Post {
-            let Setup { url, topic } = req.json().await?;
-            self.state.storage().put("push_url", &url).await?;
-            self.state.storage().put("push_topic", &topic).await?;
-            self.companion.borrow_mut().set_push(url, topic);
+            // The length is read off the header so an oversized body never
+            // spends the bandwidth of a read.
+            if let Ok(Some(length)) = req.headers().get("Content-Length") {
+                if crate::push_target::setup_body_over(&length) {
+                    REFUSED_SETUP.log(
+                        Level::Warn,
+                        "companion",
+                        "Refused a push target: its body is over the cap",
+                    );
+                    return crate::proxy::error_json(413, "The setup body is over its cap");
+                }
+            }
+            // The body is read as text and checked whole before anything is
+            // stored. A refusal answers 400 with its reason; the reason
+            // never repeats the target, which can carry a token.
+            let body = req.text().await?;
+            let push = match crate::push_target::Push::read(&body) {
+                Ok(push) => push,
+                Err(reason) => {
+                    REFUSED_SETUP.log(
+                        Level::Warn,
+                        "companion",
+                        &format!("Refused a push target: {reason}"),
+                    );
+                    return crate::proxy::error_json(400, reason);
+                }
+            };
+            self.state.storage().put("push_url", &push.url).await?;
+            self.state.storage().put("push_topic", &push.topic).await?;
+            // The line names the host alone: path and query carry tokens.
+            log::info(
+                "companion",
+                &format!("Push target saved for {}", log::host_of(&push.url)),
+            );
+            self.companion.borrow_mut().set_push(push.url, push.topic);
             return Response::from_json(&serde_json::json!({ "ok": true }));
         }
         let started = self.companion.borrow_mut().begin();
@@ -291,7 +323,10 @@ impl PushCompanion {
             };
             let state = link_state(&link);
             if let Some(qr) = qr {
-                return Response::from_json(&serde_json::json!({ "qr": qr, "link": state }));
+                let push = has_push(&self.companion);
+                return Response::from_json(
+                    &serde_json::json!({ "qr": qr, "link": state, "push": push }),
+                );
             }
             if matches!(state, "connected" | "failed") {
                 break;
@@ -304,7 +339,8 @@ impl PushCompanion {
         };
         let state = link_state(&link);
         let qr = qr.map_or(serde_json::Value::Null, serde_json::Value::String);
-        Response::from_json(&serde_json::json!({ "qr": qr, "link": state }))
+        let push = has_push(&self.companion);
+        Response::from_json(&serde_json::json!({ "qr": qr, "link": state, "push": push }))
     }
 
     async fn presence_end(&self) -> Result<Response> {
@@ -345,6 +381,12 @@ impl PushCompanion {
     }
 }
 
+/// Whether a push target is stored, for the settings to say so. Never
+/// the target itself: it can carry a token.
+fn has_push(companion: &RefCell<Companion>) -> bool {
+    companion.borrow().push_target().is_some()
+}
+
 fn relay_target(req: &Request) -> Option<Url> {
     let url = req.url().ok()?;
     url.query_pairs()
@@ -361,11 +403,4 @@ const fn link_state(link: &Link) -> &'static str {
         Link::Disconnected(_) => "disconnected",
         Link::Failed(_) => "failed",
     }
-}
-
-/// Where the pushes go
-#[derive(serde::Deserialize)]
-struct Setup {
-    url: String,
-    topic: String,
 }

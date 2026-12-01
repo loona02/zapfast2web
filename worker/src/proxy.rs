@@ -230,7 +230,7 @@ fn since(started: f64) -> f64 {
     (worker::js_sys::Date::now() - started).max(0.0)
 }
 
-fn error_json(status: u16, message: &str) -> Result<Response> {
+pub fn error_json(status: u16, message: &str) -> Result<Response> {
     Response::from_json(&serde_json::json!({ "error": message }))
         .map(|response| response.with_status(status))
 }
