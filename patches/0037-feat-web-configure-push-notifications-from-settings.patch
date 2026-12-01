@@ -1,0 +1,1173 @@
+From 1981c81480a2daf84b7162d3c28e34dc5c81aed8 Mon Sep 17 00:00:00 2001
+From: Z User <z@container>
+Date: Tue, 1 Dec 2026 05:10:25 +0000
+Subject: [PATCH] feat(web): configure push notifications from settings
+
+The instance kept a push target that nothing in the app could write:
+a user who wanted pushes while no browser was open had to send the
+URL and the topic to /api/setup by hand, and no view said whether the
+companion was linked.
+
+Settings now holds the push form next to the devices, with a URL and
+a topic field. The form checks what was typed with the instance's own
+rules before anything is sent, so a typo is named on the spot, and a
+refusal from the instance is shown by the same sentence. The block
+below it shows the WhatsApp QR and the link state, so the owner links
+the companion without leaving the page, and it says whether a target
+is stored, since the target itself has no read route.
+
+The status is polled once a second while the companion links and once
+a minute after, through the pending-answer gate the roster poll uses,
+so an answer that takes its ten seconds never stacks a second request.
+
+The owner call gained the setup and status routes behind one answer
+type, the wire event carries the status whole, and the posted answer
+is read as saved, rejected with its sentence, or refused. The QR view
+was factored out of the login page for the settings block to reuse.
+
+The pure halves, the target check with its five problems, the link
+words and the status reader, the poll interval and the form, live in a
+module built for the host too, with its unit tests.
+
+Tests: push and pairing native tests pass, the full native run passes,
+the wasm clippy of the library is clean, and the web unit tests pass in
+Firefox and Node.
+---
+ src/app.rs           |  79 +++++++++-
+ src/backend.rs       |   3 +-
+ src/backend_web.rs   |  51 ++++--
+ src/blocking.rs      |  24 +++
+ src/lib.rs           |   1 +
+ src/model.rs         |   2 +
+ src/pairing/owner.rs |  75 ++++++++-
+ src/push.rs          | 360 +++++++++++++++++++++++++++++++++++++++++++
+ src/ui/login.rs      |  25 +--
+ src/ui/settings.rs   | 160 +++++++++++++++++++
+ src/wasm_support.rs  |  55 ++++++-
+ 11 files changed, 798 insertions(+), 37 deletions(-)
+ create mode 100644 src/push.rs
+
+diff --git a/src/app.rs b/src/app.rs
+index 336bcff..a300da8 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -475,7 +475,15 @@ pub struct App {
+     gate_polled_at: Option<std::time::Instant>,
+     gate_answer_pending: bool,
+     /// The push companion's QR and link state, for the settings view.
+-    pub companion: Option<(Option<String>, String)>,
++    pub companion: Option<crate::push::Status>,
++    /// The push target as typed in the settings, and whether its save is
++    /// out. The target can carry a token, so it lives in memory only.
++    pub push_form: crate::push::Form,
++    /// When the settings last asked about the companion, and whether an
++    /// answer is still on its way. That read can hold ten seconds, so a
++    /// second one never leaves before the first is back.
++    companion_polled_at: Option<std::time::Instant>,
++    companion_answer_pending: bool,
+     /// The name this device joins the instance with, edited on the card.
+     pub device_name: String,
+     /// Writes settings and the account roster on a thread of its own, so
+@@ -1648,6 +1656,9 @@ impl App {
+             gate_polled_at: None,
+             gate_answer_pending: false,
+             companion: None,
++            push_form: crate::push::Form::default(),
++            companion_polled_at: None,
++            companion_answer_pending: false,
+             device_name: crate::pairing::default_device_name(),
+             locale,
+             settings_dirty: false,
+@@ -3992,8 +4003,10 @@ impl App {
+                 self.own_device = me;
+                 self.gate_answer_pending = false;
+             }
+-            Event::Companion { qr, state } => {
+-                self.companion = Some((qr, state));
++            Event::Companion { status } => {
++                self.companion = Some(status);
++                self.companion_answer_pending = false;
++                self.push_form.saving = false;
+             }
+             Event::Me {
+                 id,
+@@ -5198,8 +5211,11 @@ impl App {
+             Event::Error(message) => {
+                 self.sticker_import_pending = false;
+                 // A refused gate call answers with an error: the view asks
+-                // again on its own count.
++                // again on its own count, and a save that was not taken
++                // is over.
+                 self.gate_answer_pending = false;
++                self.companion_answer_pending = false;
++                self.push_form.saving = false;
+                 // The worker sends the English catalog key. `gettext` only
+                 // accepts a static key, so unknown errors stay as the worker
+                 // wrote them.
+@@ -7719,6 +7735,10 @@ impl App {
+                     self.gate_polled_at = None;
+                     self.gate_answer_pending = false;
+                 }
++                // The settings read the companion as they open.
++                if page == Page::Settings && self.page != Page::Settings {
++                    self.companion_polled_at = None;
++                }
+                 // Privacy can change on the phone at any time, and nothing
+                 // announces it: read it again whenever Settings opens.
+                 if page == Page::Settings && self.page != Page::Settings && self.is_connected() {
+@@ -10334,6 +10354,13 @@ impl App {
+             Action::GateReject(sas) => self.gate_ask(Command::GateReject(sas)),
+             Action::GateRejectAll => self.gate_ask(Command::GateRejectAll),
+             Action::GateRevoke(id) => self.gate_ask(Command::GateRevoke(id)),
++            Action::GateSetup(target) => {
++                self.push_form.saving = true;
++                self.companion_ask(Command::GateSetup {
++                    url: target.url,
++                    topic: target.topic,
++                });
++            }
+             Action::StartOverArchive => {
+                 self.dialog = None;
+                 self.backend.send(Command::StartOverArchive);
+@@ -10650,11 +10677,26 @@ impl App {
+         }
+     }
+ 
+-    /// Sends an owner operation to the backend: its answer is the view
+-    /// or a refusal, and the view waits for it before asking again.
++    /// Notes that an owner call's answer is on its way: the view waits
++    /// for it before asking again. A method taking `self` could not also
++    /// borrow the two fields.
++    fn asked(asked_at: &mut Option<std::time::Instant>, pending: &mut bool) {
++        *asked_at = Some(std::time::Instant::now());
++        *pending = true;
++    }
++
++    /// Asks for the owner's view of the instance.
+     fn gate_ask(&mut self, command: Command) {
+-        self.gate_polled_at = Some(std::time::Instant::now());
+-        self.gate_answer_pending = true;
++        Self::asked(&mut self.gate_polled_at, &mut self.gate_answer_pending);
++        self.backend.send(command);
++    }
++
++    /// Asks about the companion, or hands it the push target to save.
++    fn companion_ask(&mut self, command: Command) {
++        Self::asked(
++            &mut self.companion_polled_at,
++            &mut self.companion_answer_pending,
++        );
+         self.backend.send(command);
+     }
+ 
+@@ -10667,6 +10709,27 @@ impl App {
+         }
+     }
+ 
++    /// Asks about the companion when its count says so: once a second
++    /// while it links, once a minute after.
++    #[cfg(target_family = "wasm")]
++    pub(crate) fn companion_poll_every(&mut self) {
++        let every = self.companion_repaint_after();
++        if crate::pairing::poll_due(
++            self.companion_polled_at,
++            self.companion_answer_pending,
++            every,
++        ) {
++            self.companion_ask(Command::GateCompanionStatus);
++        }
++    }
++
++    /// How long the settings wait before they ask about the companion
++    /// again, and so before they need a frame.
++    #[cfg(target_family = "wasm")]
++    pub(crate) fn companion_repaint_after(&self) -> std::time::Duration {
++        crate::push::poll_every(self.companion.as_ref().map(|status| status.link))
++    }
++
+     pub fn toast_error(&mut self, message: impl Into<String>) {
+         let message = message.into();
+         let said = self.toast_said(&message);
+diff --git a/src/backend.rs b/src/backend.rs
+index 5a9191d..4a9f71f 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1339,8 +1339,7 @@ pub enum Event {
+     },
+     /// The push companion's link state and QR, for the settings view.
+     Companion {
+-        qr: Option<String>,
+-        state: String,
++        status: crate::push::Status,
+     },
+     /// Linked account identity.
+     Me {
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index 5388e1c..fac6415 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -2207,18 +2207,33 @@ impl DownloadWriter for LimitedCursor {
+ 
+ impl LoopState {
+     /// Runs an owner operation off the loop: the instance's answer comes
+-    /// back as an event, with the view a successful change leaves behind.
++    /// back as an event, the view a change leaves behind or the
++    /// companion's state.
+     fn gate(&self, call: owner::Call) {
+-        let events = self.events.clone();
+-        let waker = self.waker.clone();
+-        wasm_bindgen_futures::spawn_local(async move {
+-            let event = match call.run().await {
+-                Ok(roster) => Event::GateRoster {
++        self.off_loop(async move {
++            call.run().await.map(|answer| match answer {
++                owner::Answer::Roster(roster) => Event::GateRoster {
+                     devices: roster.devices,
+                     pending: roster.pending,
+                     window_until: roster.window_until,
+                     me: crate::wasm_support::device_id(),
+                 },
++                owner::Answer::Companion(status) => Event::Companion { status },
++            })
++        });
++    }
++
++    /// Runs a task off the loop and delivers what it ends with: an event,
++    /// or the sentence of why there is none.
++    fn off_loop(
++        &self,
++        task: impl std::future::Future<Output = Result<Event, owner::Problem>> + 'static,
++    ) {
++        let events = self.events.clone();
++        let waker = self.waker.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let event = match task.await {
++                Ok(event) => event,
+                 Err(owner::Problem::Refused(text)) => {
+                     log::warn!("The instance refused a gate call: {text}");
+                     Event::Error(text.to_owned())
+@@ -2454,6 +2469,10 @@ async fn run(
+                     Some(Command::GateReject(sas)) => state.gate(owner::Call::Reject(sas)),
+                     Some(Command::GateRejectAll) => state.gate(owner::Call::RejectAll),
+                     Some(Command::GateRevoke(id)) => state.gate(owner::Call::Revoke(id)),
++                    Some(Command::GateSetup { url, topic }) => {
++                        state.gate(owner::Call::Setup(crate::push::Target { url, topic }));
++                    }
++                    Some(Command::GateCompanionStatus) => state.gate(owner::Call::CompanionStatus),
+                     Some(Command::Unlink) => {
+                         // Logged-out clears this side either way; the
+                         // phone may still list an unconfirmed device.
+@@ -2903,10 +2922,11 @@ pub mod wire {
+                         me: me.clone(),
+                     },
+                 }),
+-                Event::Companion { qr, state } => Some(Self::Gate {
++                Event::Companion { status } => Some(Self::Gate {
+                     event: GateEvent::Companion {
+-                        qr: qr.clone(),
+-                        state: state.clone(),
++                        qr: status.qr.clone(),
++                        link: status.link,
++                        push: status.push,
+                     },
+                 }),
+                 _ => None,
+@@ -2980,7 +3000,9 @@ pub mod wire {
+                         window_until,
+                         me,
+                     },
+-                    GateEvent::Companion { qr, state } => Event::Companion { qr, state },
++                    GateEvent::Companion { qr, link, push } => Event::Companion {
++                        status: crate::push::Status { qr, link, push },
++                    },
+                     GateEvent::Refused => Event::Error(TOKEN_REFUSED.to_owned()),
+                 },
+             }
+@@ -3028,8 +3050,13 @@ pub mod wire {
+         },
+         /// The pairing walk's state, for the login card.
+         Pairing { state: crate::pairing::PairingState },
+-        /// The companion's QR and link state.
+-        Companion { qr: Option<String>, state: String },
++        /// The companion's QR, its link state, and whether a push
++        /// target is stored.
++        Companion {
++            qr: Option<String>,
++            link: crate::push::Link,
++            push: bool,
++        },
+         /// A gate call was refused: the token expired or the device left.
+         Refused,
+     }
+diff --git a/src/blocking.rs b/src/blocking.rs
+index 5f2bf53..4515317 100644
+--- a/src/blocking.rs
++++ b/src/blocking.rs
+@@ -55,6 +55,30 @@ pub(crate) fn localize_error(locale: crate::i18n::Locale, error: String) -> Stri
+             "Not linked to the instance yet, try again in a moment",
+         )
+         .into_owned(),
++        "The instance did not save the push target" => {
++            crate::i18n::gettext(locale, "The instance did not save the push target").into_owned()
++        }
++        "The instance did not answer about the companion" => {
++            crate::i18n::gettext(locale, "The instance did not answer about the companion")
++                .into_owned()
++        }
++        "The push URL must start with https://" => {
++            crate::i18n::gettext(locale, "The push URL must start with https://").into_owned()
++        }
++        "The push URL is over 2,048 characters" => {
++            crate::i18n::gettext(locale, "The push URL is over 2,048 characters").into_owned()
++        }
++        "The push URL is not a URL" => {
++            crate::i18n::gettext(locale, "The push URL is not a URL").into_owned()
++        }
++        "The topic must hold 1 to 64 characters" => {
++            crate::i18n::gettext(locale, "The topic must hold 1 to 64 characters").into_owned()
++        }
++        "The topic may hold letters, digits, dashes and underscores only" => crate::i18n::gettext(
++            locale,
++            "The topic may hold letters, digits, dashes and underscores only",
++        )
++        .into_owned(),
+         _ => error,
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 8afa6fc..1a18199 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -54,6 +54,7 @@ pub mod pairing;
+ pub mod paths;
+ pub mod privacy;
+ pub mod proxy;
++pub mod push;
+ pub mod qr;
+ pub mod safety;
+ pub mod settings;
+diff --git a/src/model.rs b/src/model.rs
+index 21545eb..3bfc72a 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -3425,6 +3425,8 @@ pub enum Action {
+     GateRejectAll,
+     /// Unlinks an enrolled device.
+     GateRevoke(String),
++    /// Saves the push target the instance's companion dials.
++    GateSetup(crate::push::Target),
+     /// Sets aside an archive whose key is gone and links again.
+     StartOverArchive,
+     Quit,
+diff --git a/src/pairing/owner.rs b/src/pairing/owner.rs
+index 03a7659..4810d90 100644
+--- a/src/pairing/owner.rs
++++ b/src/pairing/owner.rs
+@@ -3,7 +3,8 @@
+ // SPDX-License-Identifier: AGPL-3.0-or-later
+ 
+ //! The owner's side of the gate: one call changes the instance's roster
+-//! or window, and every call ends with a fresh read of the owner's view.
++//! or window, or saves the push target, and every call ends with a fresh
++//! read of what it touched.
+ 
+ /// One owner operation, as the backend loop runs it off the loop.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -20,6 +21,10 @@ pub enum Call {
+     RejectAll,
+     /// Unlinks an enrolled device.
+     Revoke(String),
++    /// Saves the push target the companion dials.
++    Setup(crate::push::Target),
++    /// Asks for the companion's link state and QR.
++    CompanionStatus,
+ }
+ 
+ /// Why a call ended without a view.
+@@ -35,11 +40,13 @@ pub enum Problem {
+ 
+ impl Call {
+     /// The change the call asks for, as a route and its body. A poll
+-    /// changes nothing.
++    /// and a companion read change nothing, and a push target posts
++    /// through the route that explains a refusal.
+     #[must_use]
+     pub fn change(&self) -> Option<(&'static str, serde_json::Value)> {
+         match self {
+-            Self::Poll => None,
++            Self::Poll | Self::CompanionStatus => None,
++            Self::Setup(_) => None,
+             Self::Invite => Some(("/api/devices/invite", serde_json::json!({}))),
+             Self::Approve(sas) => Some(("/api/devices/approve", serde_json::json!({ "sas": sas }))),
+             Self::Reject(sas) => Some(("/api/devices/reject", serde_json::json!({ "sas": sas }))),
+@@ -57,6 +64,8 @@ impl Call {
+             Self::Approve(_) => "The instance did not link that device, its entry may be gone",
+             Self::Reject(_) | Self::RejectAll => "The instance did not reject that entry",
+             Self::Revoke(_) => "The instance did not unlink that device, it is the last one",
++            Self::Setup(_) => "The instance did not save the push target",
++            Self::CompanionStatus => "The instance did not answer about the companion",
+         }
+     }
+ }
+@@ -64,10 +73,36 @@ impl Call {
+ #[cfg(target_family = "wasm")]
+ use crate::pairing::Roster;
+ 
++/// What a call ends with: the owner's view, or the companion's state.
++#[cfg(target_family = "wasm")]
++pub enum Answer {
++    Roster(Roster),
++    Companion(crate::push::Status),
++}
++
+ #[cfg(target_family = "wasm")]
+ impl Call {
+-    /// Runs the call, then reads the view it leaves behind.
+-    pub async fn run(&self) -> Result<Roster, Problem> {
++    /// Runs the call, then reads what the instance holds after it.
++    pub async fn run(&self) -> Result<Answer, Problem> {
++        if let Self::CompanionStatus = self {
++            return Ok(Answer::Companion(companion(self).await?));
++        }
++        if let Self::Setup(target) = self {
++            match crate::wasm_support::post_checked("/api/setup", &target.body()).await {
++                Ok(crate::wasm_support::Checked::Saved) => {}
++                Ok(crate::wasm_support::Checked::Rejected(reason)) => {
++                    return Err(Problem::Refused(
++                        crate::push::Problem::of(&reason)
++                            .map_or(self.refusal(), |problem| problem.sentence()),
++                    ));
++                }
++                Ok(crate::wasm_support::Checked::Refused) => {
++                    return Err(Problem::Refused(self.refusal()));
++                }
++                Err(error) => return Err(problem(error)),
++            }
++            return Ok(Answer::Companion(companion(self).await?));
++        }
+         if let Some((route, body)) = self.change() {
+             match crate::wasm_support::post_json(route, &body, true).await {
+                 Ok(Some(_)) => {}
+@@ -77,6 +112,7 @@ impl Call {
+         }
+         match crate::wasm_support::get_json("/api/devices").await {
+             Ok(Some(view)) => serde_json::from_value(view)
++                .map(Answer::Roster)
+                 .map_err(|error| Problem::Unreachable(format!("the view did not parse: {error}"))),
+             Ok(None) => Err(Problem::Refused(self.refusal())),
+             Err(error) => Err(problem(error)),
+@@ -84,6 +120,17 @@ impl Call {
+     }
+ }
+ 
++/// Reads the companion's state; a `404` is a refusal like any other.
++#[cfg(target_family = "wasm")]
++async fn companion(call: &Call) -> Result<crate::push::Status, Problem> {
++    match crate::wasm_support::get_json("/api/setup").await {
++        Ok(Some(answer)) => crate::push::read_status(&answer)
++            .ok_or_else(|| Problem::Unreachable("the companion's answer did not parse".to_owned())),
++        Ok(None) => Err(Problem::Refused(call.refusal())),
++        Err(error) => Err(problem(error)),
++    }
++}
++
+ /// A call that could not be made. A missing token means the device sits
+ /// between two sessions, which passes; anything else is the instance not
+ /// answering.
+@@ -107,6 +154,12 @@ mod tests {
+     #[test]
+     fn a_poll_changes_nothing_and_every_other_call_names_its_route() {
+         assert_eq!(Call::Poll.change(), None);
++        let target = crate::push::Target {
++            url: "https://ntfy.sh/t".to_owned(),
++            topic: "t".to_owned(),
++        };
++        assert_eq!(Call::Setup(target).change(), None);
++        assert_eq!(Call::CompanionStatus.change(), None);
+         let (route, body) = Call::Invite.change().expect("an invite changes the window");
+         assert_eq!(route, "/api/devices/invite");
+         assert_eq!(body, json!({}));
+@@ -149,5 +202,17 @@ mod tests {
+             Call::Revoke(String::new()).refusal(),
+             "The instance did not unlink that device, it is the last one"
+         );
++        assert_eq!(
++            Call::Setup(crate::push::Target {
++                url: String::new(),
++                topic: String::new(),
++            })
++            .refusal(),
++            "The instance did not save the push target"
++        );
++        assert_eq!(
++            Call::CompanionStatus.refusal(),
++            "The instance did not answer about the companion"
++        );
+     }
+ }
+diff --git a/src/push.rs b/src/push.rs
+new file mode 100644
+index 0000000..6018823
+--- /dev/null
++++ b/src/push.rs
+@@ -0,0 +1,360 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The push target of the instance's companion: what the settings check
++//! before a target is saved, how the companion's answer reads, and how
++//! often the settings read it. Pure on purpose, so the desktop builds it
++//! and the tests run natively.
++
++use std::time::Duration;
++
++/// The most a push URL holds, in characters.
++pub const URL_LIMIT: usize = 2_048;
++/// The most a topic holds. ntfy takes letters, digits, dashes and
++/// underscores in a topic, and no more than 64 of them.
++pub const TOPIC_LIMIT: usize = 64;
++
++/// Where the pushes go.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Target {
++    pub url: String,
++    pub topic: String,
++}
++
++/// Why a typed target is not saved. Each sentence is also the one the
++/// instance answers a refused target with, so one catalog key serves both.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Problem {
++    NotHttps,
++    UrlTooLong,
++    NotUrl,
++    TopicLength,
++    TopicCharset,
++}
++
++impl Problem {
++    /// The English sentence; the catalog's key.
++    #[must_use]
++    pub const fn sentence(self) -> &'static str {
++        match self {
++            Self::NotHttps => "The push URL must start with https://",
++            Self::UrlTooLong => "The push URL is over 2,048 characters",
++            Self::NotUrl => "The push URL is not a URL",
++            Self::TopicLength => "The topic must hold 1 to 64 characters",
++            Self::TopicCharset => "The topic may hold letters, digits, dashes and underscores only",
++        }
++    }
++
++    /// The problem the instance's sentence names, when it is one of these.
++    #[must_use]
++    pub fn of(sentence: &str) -> Option<Self> {
++        let problems = [
++            Self::NotHttps,
++            Self::UrlTooLong,
++            Self::NotUrl,
++            Self::TopicLength,
++            Self::TopicCharset,
++        ];
++        problems
++            .into_iter()
++            .find(|problem| problem.sentence() == sentence)
++    }
++}
++
++impl Target {
++    /// Checks a target as typed, trimmed: the way the instance checks it
++    /// before it stores anything.
++    pub fn check(url: &str, topic: &str) -> Result<Self, Problem> {
++        let url = url.trim();
++        let topic = topic.trim();
++        if !url.starts_with("https://") {
++            return Err(Problem::NotHttps);
++        }
++        if url.chars().count() > URL_LIMIT {
++            return Err(Problem::UrlTooLong);
++        }
++        if url::Url::parse(url).is_err() {
++            return Err(Problem::NotUrl);
++        }
++        let topic_long_enough = !topic.is_empty() && topic.len() <= TOPIC_LIMIT;
++        if !topic_long_enough {
++            return Err(Problem::TopicLength);
++        }
++        let plain = topic
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
++        if !plain {
++            return Err(Problem::TopicCharset);
++        }
++        Ok(Self {
++            url: url.to_owned(),
++            topic: topic.to_owned(),
++        })
++    }
++
++    /// The body of the post that saves it.
++    #[must_use]
++    pub fn body(&self) -> serde_json::Value {
++        serde_json::json!({ "url": self.url, "topic": self.topic })
++    }
++}
++
++/// The companion's link to WhatsApp, as the instance words it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Link {
++    Starting,
++    Unlinked,
++    Connecting,
++    Connected,
++    Disconnected,
++    Failed,
++}
++
++impl Link {
++    /// The instance's word for a link state; `None` for one this build
++    /// does not know.
++    #[must_use]
++    pub fn parse(word: &str) -> Option<Self> {
++        match word {
++            "starting" => Some(Self::Starting),
++            "unlinked" => Some(Self::Unlinked),
++            "connecting" => Some(Self::Connecting),
++            "connected" => Some(Self::Connected),
++            "disconnected" => Some(Self::Disconnected),
++            "failed" => Some(Self::Failed),
++            _ => None,
++        }
++    }
++
++    /// The English sentence the settings show; the catalog's key.
++    #[must_use]
++    pub const fn sentence(self) -> &'static str {
++        match self {
++            Self::Starting => "The companion is starting.",
++            Self::Unlinked => "Scan this code with WhatsApp: Menu, Linked devices, Link a device.",
++            Self::Connecting => "The phone said yes, the companion is connecting.",
++            Self::Connected => "Linked. Pushes go out while no browser is open.",
++            Self::Disconnected => "The link dropped, the companion reconnects on its own.",
++            Self::Failed => "The companion could not link, its reason is in the instance's log.",
++        }
++    }
++}
++
++/// What the instance answers about the companion: the code the phone has
++/// not scanned yet, the link state, and whether a push target is stored.
++/// Never which target: it can carry a token.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Status {
++    pub qr: Option<String>,
++    pub link: Link,
++    pub push: bool,
++}
++
++/// Reads the answer of `GET /api/setup`; `None` when it does not parse.
++#[must_use]
++pub fn read_status(answer: &serde_json::Value) -> Option<Status> {
++    let link = Link::parse(answer.get("link")?.as_str()?)?;
++    let qr = match answer.get("qr") {
++        None | Some(serde_json::Value::Null) => None,
++        Some(serde_json::Value::String(code)) => Some(code.clone()),
++        Some(_) => return None,
++    };
++    let push = answer.get("push").and_then(serde_json::Value::as_bool) == Some(true);
++    Some(Status { qr, link, push })
++}
++
++/// How often the settings read the companion: once a second while it
++/// links, so the code and the states move at the phone's pace, and once a
++/// minute after, since every read is a request the instance pays for.
++#[must_use]
++pub const fn poll_every(link: Option<Link>) -> Duration {
++    match link {
++        Some(Link::Connected | Link::Failed) => Duration::from_secs(60),
++        Some(Link::Starting | Link::Unlinked | Link::Connecting | Link::Disconnected) | None => {
++            Duration::from_secs(1)
++        }
++    }
++}
++
++/// What the settings form holds between frames. The target can carry a
++/// token, so the form lives in memory and is never written anywhere.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Form {
++    pub url: String,
++    pub topic: String,
++    /// Why the last submit was not sent, when it was not.
++    pub problem: Option<Problem>,
++    /// A save is out and the instance has not answered.
++    pub saving: bool,
++}
++
++impl Form {
++    /// Checks the fields as typed: the target to save, or the reason kept
++    /// under the fields.
++    pub fn submit(&mut self) -> Option<Target> {
++        match Target::check(&self.url, &self.topic) {
++            Ok(target) => {
++                self.problem = None;
++                Some(target)
++            }
++            Err(problem) => {
++                self.problem = Some(problem);
++                None
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use super::{Form, Link, Problem, Status, Target, URL_LIMIT, poll_every, read_status};
++    use serde_json::json;
++
++    #[test]
++    fn a_target_as_ntfy_takes_one_passes_trimmed() {
++        let target =
++            Target::check("  https://ntfy.sh/my_topic-2 ", " my_topic-2 ").expect("a plain target");
++        assert_eq!(target.url, "https://ntfy.sh/my_topic-2");
++        assert_eq!(target.topic, "my_topic-2");
++        assert_eq!(
++            target.body(),
++            json!({ "url": "https://ntfy.sh/my_topic-2", "topic": "my_topic-2" })
++        );
++        // A token may ride in the URL: it is kept whole.
++        let target = Target::check("https://ntfy.sh/t?auth=tk_0123456789", "t")
++            .expect("a token in the query");
++        assert_eq!(target.url, "https://ntfy.sh/t?auth=tk_0123456789");
++        let longest = format!("https://ntfy.sh/{}", "a".repeat(URL_LIMIT - 16));
++        assert_eq!(longest.chars().count(), URL_LIMIT);
++        assert!(
++            Target::check(&longest, "t").is_ok(),
++            "2,048 characters still pass"
++        );
++        assert!(
++            Target::check("https://ntfy.sh/t", &"t".repeat(super::TOPIC_LIMIT)).is_ok(),
++            "64 characters still pass"
++        );
++    }
++
++    #[test]
++    fn each_broken_target_names_its_problem() {
++        assert_eq!(
++            Target::check("http://ntfy.sh/t", "t"),
++            Err(Problem::NotHttps)
++        );
++        assert_eq!(Target::check("", "t"), Err(Problem::NotHttps));
++        assert_eq!(
++            Target::check(&format!("https://ntfy.sh/{}", "a".repeat(URL_LIMIT)), "t"),
++            Err(Problem::UrlTooLong)
++        );
++        assert_eq!(Target::check("https://", "t"), Err(Problem::NotUrl));
++        assert_eq!(Target::check("https://a b/t", "t"), Err(Problem::NotUrl));
++        assert_eq!(
++            Target::check("https://ntfy.sh/t", ""),
++            Err(Problem::TopicLength)
++        );
++        assert_eq!(
++            Target::check("https://ntfy.sh/t", &"t".repeat(super::TOPIC_LIMIT + 1)),
++            Err(Problem::TopicLength)
++        );
++        assert_eq!(
++            Target::check("https://ntfy.sh/t", "my topic"),
++            Err(Problem::TopicCharset)
++        );
++        assert_eq!(
++            Target::check("https://ntfy.sh/t", "t/é"),
++            Err(Problem::TopicCharset)
++        );
++    }
++
++    #[test]
++    fn a_problem_is_found_by_its_sentence() {
++        for problem in [
++            Problem::NotHttps,
++            Problem::UrlTooLong,
++            Problem::NotUrl,
++            Problem::TopicLength,
++            Problem::TopicCharset,
++        ] {
++            assert_eq!(Problem::of(problem.sentence()), Some(problem));
++        }
++        assert_eq!(Problem::of("anything else"), None);
++    }
++
++    #[test]
++    fn the_instance_s_answer_reads() {
++        let answer = json!({ "qr": "2@abc,def", "link": "unlinked", "push": true });
++        assert_eq!(
++            read_status(&answer),
++            Some(Status {
++                qr: Some("2@abc,def".to_owned()),
++                link: Link::Unlinked,
++                push: true,
++            })
++        );
++        let answer = json!({ "qr": null, "link": "connected", "push": false });
++        assert_eq!(
++            read_status(&answer),
++            Some(Status {
++                qr: None,
++                link: Link::Connected,
++                push: false,
++            })
++        );
++        // Every word the instance has is known, and crosses as itself.
++        for word in [
++            "starting",
++            "unlinked",
++            "connecting",
++            "connected",
++            "disconnected",
++            "failed",
++        ] {
++            let link = Link::parse(word).expect("a known word");
++            assert_eq!(
++                serde_json::to_string(&link).expect("serializes"),
++                format!("\"{word}\"")
++            );
++        }
++        assert!(read_status(&json!({ "qr": null, "link": "elsewhere", "push": true })).is_none());
++        assert!(read_status(&json!({ "qr": 7, "link": "failed", "push": true })).is_none());
++        // A field left out reads as absent, an unknown word as no answer.
++        assert_eq!(
++            read_status(&json!({ "link": "failed" })).map(|status| status.push),
++            Some(false)
++        );
++        assert_eq!(
++            Link::Failed.sentence(),
++            "The companion could not link, its reason is in the instance's log."
++        );
++    }
++
++    #[test]
++    fn the_settings_read_once_a_second_until_linked() {
++        assert_eq!(poll_every(None), Duration::from_secs(1));
++        assert_eq!(poll_every(Some(Link::Starting)), Duration::from_secs(1));
++        assert_eq!(poll_every(Some(Link::Unlinked)), Duration::from_secs(1));
++        assert_eq!(poll_every(Some(Link::Connecting)), Duration::from_secs(1));
++        assert_eq!(poll_every(Some(Link::Disconnected)), Duration::from_secs(1));
++        assert_eq!(poll_every(Some(Link::Connected)), Duration::from_secs(60));
++        assert_eq!(poll_every(Some(Link::Failed)), Duration::from_secs(60));
++    }
++
++    #[test]
++    fn the_form_keeps_the_reason_of_a_submit_not_sent() {
++        let mut form = Form::default();
++        assert!(form.submit().is_none());
++        assert_eq!(form.problem, Some(Problem::NotHttps));
++        form.url = "https://ntfy.sh/t".to_owned();
++        assert!(form.submit().is_none());
++        assert_eq!(form.problem, Some(Problem::TopicLength));
++        form.topic = "t".to_owned();
++        let target = form.submit().expect("the target");
++        assert_eq!(target.topic, "t");
++        assert_eq!(form.problem, None, "a sent submit clears the reason");
++    }
++}
+diff --git a/src/ui/login.rs b/src/ui/login.rs
+index 3935a62..d716e77 100644
+--- a/src/ui/login.rs
++++ b/src/ui/login.rs
+@@ -314,15 +314,10 @@ fn pairing_view(app: &mut App, ui: &mut egui::Ui, state: &crate::pairing::Pairin
+     }
+ }
+ 
+-fn qr_view(app: &mut App, ui: &mut egui::Ui, code: &str) {
+-    let palette = app.palette;
+-    let locale = app.locale;
+-    theme::text(
+-        ui,
+-        crate::i18n::gettext(locale, "Link this computer"),
+-        theme::semibold(16.0),
+-        palette.text,
+-    );
++/// Draws the code the phone scans, 260 points wide; an alert when the
++/// code does not fit a QR. The settings draw the companion's code the
++/// same way.
++pub(super) fn qr_code(ui: &mut egui::Ui, code: &str, palette: &theme::Palette) {
+     let side = 260.0;
+     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+     match Qr::encode(code) {
+@@ -332,6 +327,18 @@ fn qr_view(app: &mut App, ui: &mut egui::Ui, code: &str) {
+             theme::paint_icon(ui, Icon::CircleAlert, rect, 32.0, palette.danger);
+         }
+     }
++}
++
++fn qr_view(app: &mut App, ui: &mut egui::Ui, code: &str) {
++    let palette = app.palette;
++    let locale = app.locale;
++    theme::text(
++        ui,
++        crate::i18n::gettext(locale, "Link this computer"),
++        theme::semibold(16.0),
++        palette.text,
++    );
++    qr_code(ui, code, &palette);
+     ui.add_space(4.0);
+     let step1 = crate::i18n::gettext(locale, "Open WhatsApp on your phone");
+     let step2 = crate::i18n::gettext(locale, "Tap Menu or Settings, then Linked devices");
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 0be93b2..4ae7222 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -218,6 +218,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+     // section, and nothing to ask.
+     #[cfg(target_family = "wasm")]
+     app.gate_poll_every(std::time::Duration::from_secs(30));
++    // The companion's block reads once a second while it links; the page
++    // repaints on that count, so the read goes out.
++    #[cfg(target_family = "wasm")]
++    {
++        app.companion_poll_every();
++        ui.request_repaint_after(app.companion_repaint_after());
++    }
+     let palette = app.palette;
+     let locale = app.locale;
+     // The caption buttons ZapFast draws, beside the column's title row when
+@@ -971,9 +978,162 @@ fn devices_section(app: &App) -> Option<Section> {
+             }
+         },
+     );
++    section.block(
++        vec![
++            translated(locale, "Push notifications"),
++            translated(locale, "ntfy"),
++        ],
++        push_form,
++    );
++    section.block(
++        vec![
++            translated(locale, "Push companion"),
++            translated(locale, "WhatsApp QR"),
++        ],
++        companion_block,
++    );
+     Some(section)
+ }
+ 
++/// Where the companion sends a push while no browser is open. An access
++/// token may ride in the URL: it is typed here, saved on the instance,
++/// and kept out of every log and of every file on this device.
++#[cfg(target_family = "wasm")]
++fn push_form(ui: &mut egui::Ui, app: &mut App) {
++    use crate::i18n::gettext;
++    let palette = app.palette;
++    let locale = app.locale;
++    ui.add_space(4.0);
++    theme::text(
++        ui,
++        gettext(locale, "Push notifications"),
++        theme::semibold(14.0),
++        palette.text,
++    );
++    theme::paragraph(
++        ui,
++        gettext(
++            locale,
++            "While no browser is open, the instance's companion sends each message to this ntfy topic. An access token may ride in the URL: it stays on the instance and is never logged.",
++        ),
++        theme::regular(12.5),
++        palette.secondary,
++    );
++    ui.add_space(6.0);
++    let mut submit = false;
++    let focus_first = ui.memory(|memory| memory.focused().is_none());
++    {
++        let busy = app.push_form.saving;
++        let fields = [
++            (
++                "push-url",
++                gettext(locale, "https://ntfy.sh/your-topic").into_owned(),
++                &mut app.push_form.url,
++            ),
++            (
++                "push-topic",
++                gettext(locale, "Topic").into_owned(),
++                &mut app.push_form.topic,
++            ),
++        ];
++        for (index, (id, hint, text)) in fields.into_iter().enumerate() {
++            let id = egui::Id::new(id);
++            // TextEdit surrenders focus on Enter; take the key before drawing it.
++            submit |= ui.memory(|memory| memory.has_focus(id))
++                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
++            let response = ui.add_enabled(
++                !busy,
++                egui::TextEdit::singleline(text)
++                    .id(id)
++                    .hint_text(hint)
++                    .font(theme::regular(13.0))
++                    .desired_width(320.0_f32.min(ui.available_width())),
++            );
++            if index == 0 && focus_first && !busy {
++                response.request_focus();
++            }
++        }
++    }
++    if let Some(problem) = app.push_form.problem {
++        widgets::rich_text(
++            ui,
++            &gettext(locale, problem.sentence()),
++            theme::regular(12.5),
++            palette.danger,
++        );
++    }
++    ui.horizontal(|ui| {
++        let busy = app.push_form.saving;
++        submit |= ui
++            .add_enabled_ui(!busy, |ui| {
++                theme::pill_button(ui, &palette, &gettext(locale, "Save"), true)
++            })
++            .inner
++            .clicked();
++        if busy {
++            theme::spinner(ui, 16.0, palette.accent);
++        }
++    });
++    ui.add_space(10.0);
++    if submit
++        && !app.push_form.saving
++        && let Some(target) = app.push_form.submit()
++    {
++        app.actions.push(Action::GateSetup(target));
++    }
++}
++
++/// The companion's link to WhatsApp: the code the phone scans while it
++/// waits, the state in a sentence, and whether a push target is saved.
++#[cfg(target_family = "wasm")]
++fn companion_block(ui: &mut egui::Ui, app: &mut App) {
++    use crate::i18n::gettext;
++    let palette = app.palette;
++    let locale = app.locale;
++    ui.add_space(4.0);
++    theme::text(
++        ui,
++        gettext(locale, "Push companion"),
++        theme::semibold(14.0),
++        palette.text,
++    );
++    let Some(status) = app.companion.clone() else {
++        ui.horizontal(|ui| {
++            theme::spinner(ui, 16.0, palette.accent);
++            theme::text(
++                ui,
++                gettext(locale, "Asking the instance…"),
++                theme::regular(13.0),
++                palette.secondary,
++            );
++        });
++        ui.add_space(10.0);
++        return;
++    };
++    if let Some(code) = status.qr.as_deref() {
++        super::login::qr_code(ui, code, &palette);
++    }
++    theme::paragraph(
++        ui,
++        gettext(locale, status.link.sentence()),
++        theme::regular(13.0),
++        palette.secondary,
++    );
++    let saved = if status.push {
++        gettext(
++            locale,
++            "A push target is saved on this instance. Type a new one to replace it.",
++        )
++    } else {
++        gettext(
++            locale,
++            "No push target is saved yet: without one, messages reach this browser only.",
++        )
++    };
++    theme::paragraph(ui, saved, theme::regular(12.5), palette.dim);
++    ui.add_space(10.0);
++}
++
+ /// The app lock: a password, how long ZapFast may go unused, and the form
+ /// that sets, changes, or removes the password.
+ fn app_lock_rows(app: &App, privacy: &mut Section) {
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+index acafc8c..9a30bbf 100644
+--- a/src/wasm_support.rs
++++ b/src/wasm_support.rs
+@@ -337,6 +337,17 @@ pub(crate) async fn post_json(
+     body: &serde_json::Value,
+     auth: bool,
+ ) -> anyhow::Result<Option<serde_json::Value>> {
++    let request = post_request(path, body, auth)?;
++    answer_json(request, path).await
++}
++
++/// Builds the POST of a JSON body, with the session token when `auth`
++/// asks for it.
++fn post_request(
++    path: &str,
++    body: &serde_json::Value,
++    auth: bool,
++) -> anyhow::Result<web_sys::Request> {
+     let init = web_sys::RequestInit::new();
+     init.set_method("POST");
+     init.set_body(&js_sys::Uint8Array::from(
+@@ -353,7 +364,49 @@ pub(crate) async fn post_json(
+             session_header(js_sys::Date::now()).ok_or_else(|| anyhow::anyhow!(NO_TOKEN))?;
+         let _ = request.headers().set("authorization", &header);
+     }
+-    answer_json(request, path).await
++    Ok(request)
++}
++
++/// What a route that explains its refusals answered.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum Checked {
++    /// The `200` of a change the instance took.
++    Saved,
++    /// The `400` of a change it refused, and its sentence.
++    Rejected(String),
++    /// The empty `404` of a device it does not know.
++    Refused,
++}
++
++/// Posts JSON with the session token to a route that answers a `400`
++/// with its reason as `{"error": ...}`: the settings show that reason
++/// under the fields it is about.
++pub(crate) async fn post_checked(path: &str, body: &serde_json::Value) -> anyhow::Result<Checked> {
++    let request = post_request(path, body, true)?;
++    let answer = fetch_through_scope(&request).await?;
++    let status = answer.status();
++    if status == 200 {
++        return Ok(Checked::Saved);
++    }
++    if status == 400 {
++        let text = read_body(&answer).await;
++        let reason = serde_json::from_slice::<serde_json::Value>(&text)
++            .ok()
++            .and_then(|value| {
++                value
++                    .get("error")
++                    .and_then(serde_json::Value::as_str)
++                    .map(str::to_owned)
++            });
++        return match reason {
++            Some(reason) => Ok(Checked::Rejected(reason)),
++            None => Err(anyhow::anyhow!("{path} answered what it should not")),
++        };
++    }
++    if status == 404 {
++        return Ok(Checked::Refused);
++    }
++    Err(anyhow::anyhow!("{path} answered {status}"))
+ }
+ 
+ /// Reads from the instance with the session token, for the owner's view.
+-- 
+2.47.3
+
