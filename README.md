@@ -16,7 +16,8 @@ pictures and documents; a reload re-fetches what was shown. The worker
 also hosts the push companion: a second linked device that stays online,
 keeps only message metadata, and pushes it to ntfy while no browser page
 is open. Voice messages and calls stay desktop-only for now, and the
-companion links again through its QR after the worker recycles it.
+companion links again through the QR in Settings after the worker
+recycles it.
 
 The repository ships source only; no build output is tracked. The browser
 wasm is built by CI and by the workflows, and a local build needs the steps
@@ -31,12 +32,53 @@ The button opens Cloudflare's deploy page for the GitHub mirror. The mirror
 holds the prebuilt browser wasm, the prebuilt worker bundle and the root
 `wrangler.jsonc` the button needs, so no toolchain is installed on your side:
 authorize Cloudflare, name your worker, and the page deploys it. Once it
-finishes, the printed `workers.dev` URL is your instance; open it and scan
-the QR. The button form was chosen over the subdirectory form
-(`<mirror>/tree/main/worker`) on purpose: with a subdirectory Cloudflare
-treats that subdirectory as the repository root, and this repository's
-`worker/wrangler.jsonc` reads its assets from `../web`, which the
-subdirectory root cannot satisfy.
+finishes, the printed `workers.dev` URL is your instance: open it and
+scan the QR. The first browser profile to open it claims the instance,
+see "Linking devices" below. The button form was chosen over the
+subdirectory form (`<mirror>/tree/main/worker`) on purpose: with a
+subdirectory Cloudflare treats that subdirectory as the repository root,
+and this repository's `worker/wrangler.jsonc` reads its assets from
+`../web`, which the subdirectory root cannot satisfy.
+
+## Linking devices
+
+The worker is your instance, and its URL is a secret: give it only to
+the browser profiles you link, as you would a password. Nothing opens
+without a device the instance already trusts, but the URL is what a
+stranger would need to start asking.
+
+The first profile to open the URL claims the instance. It creates its
+own device key in the browser's IndexedDB and enrolls itself: nothing
+is typed and no terminal is needed. From then on the instance keeps a
+list of linked devices, eight at the most.
+
+A later profile, or the same one after its storage was wiped, starts as
+a newcomer. Its card reads "Link this device" and shows no code until a
+linked device opens a window: there, Settings, Devices, Link a device,
+Open the window. The newcomer then shows an eight digit code in large
+digits, and the linked device's dialog lists it under the name the
+newcomer typed. Compare the two codes and press Link on the entry that
+matches. The window closes by itself after two minutes, and the dialog
+never lists more than three newcomers.
+
+A linked device manages the others from Settings, Devices: the list of
+linked devices with an Unlink button on each, and the push companion.
+Unlinking a device closes its sockets at once, and its next requests
+are refused as soon as the Worker's copy of the list refreshes, within
+a minute. The last linked device stays: without one, nothing could
+approve a newcomer, and the instance could never be opened again.
+
+If every linked profile is lost anyway (storage wiped, device gone),
+the instance is stranded: a redeploy over the same worker keeps its
+list, so start over with a fresh worker, deployed under a new name or
+after the old one was deleted, and link your devices again.
+
+Push notifications are set in Settings too. Under Devices, "Push
+notifications" takes an ntfy URL and a topic, and the companion shows
+its WhatsApp QR and link state below, so a recycled companion is
+linked again without leaving the page. The target is checked before it
+is sent, and it reaches the instance only over the session a linked
+device holds.
 
 ## Development setup
 
@@ -72,9 +114,11 @@ directory:
     npm run dev
 
 Builds the wasm bundle and starts a local server at http://localhost:8787.
-You should see the placeholder page at `/`, a `{"error": "not implemented"}`
-JSON reply from `/api/setup`, and a WebSocket upgrade on `/ws/presence`.
-Stop it with Ctrl-C.
+`/` serves the app, whose first profile claims the instance as above.
+The instance routes answer an empty `404` to a caller without a
+credential: `/api/setup`, `/ws/presence`, `/ws/relay` and `/api/proxy`
+serve the devices the app links, and nothing else. Stop the server
+with Ctrl-C.
 
 ## Deploying from a terminal
 
