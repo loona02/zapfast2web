@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use wasm_bindgen::JsCast as _;
-use zapfast::backend::wire::{WireCommand, WireEvent, decode};
+use zapfast::backend::wire::{GateOp, WireCommand, WireEvent, decode};
 use zapfast::backend::{Backend, Command, PickedFile, Waker};
 use zapfast::paths::AppDirs;
 
@@ -62,6 +62,17 @@ fn to_command(command: WireCommand) -> Command {
         WireCommand::Unlink => Command::Unlink,
         WireCommand::Shutdown => Command::Shutdown,
         WireCommand::PairWithPhone { phone } => Command::PairWithPhone(phone),
+        WireCommand::PairName { name } => Command::PairName(name),
+        WireCommand::Gate { op } => match op {
+            GateOp::Invite => Command::GateInvite,
+            GateOp::Poll => Command::GatePoll,
+            GateOp::Approve { sas } => Command::GateApprove(sas),
+            GateOp::Reject { sas } => Command::GateReject(sas),
+            GateOp::RejectAll => Command::GateRejectAll,
+            GateOp::Revoke { id } => Command::GateRevoke(id),
+            GateOp::Setup { url, topic } => Command::GateSetup { url, topic },
+            GateOp::CompanionStatus => Command::GateCompanionStatus,
+        },
         WireCommand::SendText { chat, text } => Command::SendText {
             chat,
             text,
@@ -137,7 +148,7 @@ mod tests {
     use super::to_command;
     use wasm_bindgen_test::wasm_bindgen_test;
     use zapfast::backend::Command;
-    use zapfast::backend::wire::WireCommand;
+    use zapfast::backend::wire::{GateOp, WireCommand};
 
     // The crate only builds for wasm, so this runs through wasm-bindgen-test.
     #[wasm_bindgen_test]
@@ -149,5 +160,71 @@ mod tests {
             to_command(command),
             Command::PairWithPhone(phone) if phone == "34600111222"
         ));
+    }
+
+    #[wasm_bindgen_test]
+    fn a_gate_operation_crosses_the_wire_and_reaches_the_backend() {
+        // The page serializes, the worker parses: both halves of the bridge
+        // on every operation.
+        for op in [
+            GateOp::Invite,
+            GateOp::Poll,
+            GateOp::Approve {
+                sas: "1234-5678".into(),
+            },
+            GateOp::Reject {
+                sas: "1234-5678".into(),
+            },
+            GateOp::RejectAll,
+            GateOp::Revoke {
+                id: "device-key".into(),
+            },
+            GateOp::Setup {
+                url: "https://ntfy.sh/x".into(),
+                topic: "y".into(),
+            },
+            GateOp::CompanionStatus,
+        ] {
+            let text = serde_json::to_string(&WireCommand::Gate { op: op.clone() })
+                .expect("the wire carries the command");
+            let back: WireCommand = serde_json::from_str(&text).expect("the wire reads it back");
+            assert_eq!(back, WireCommand::Gate { op });
+        }
+        let text = r#"{"type":"gate","op":{"type":"approve","sas":"1234-5678"}}"#;
+        let command: WireCommand =
+            serde_json::from_str(text).expect("the wire carries the command");
+        assert!(matches!(
+            to_command(command),
+            Command::GateApprove(sas) if sas == "1234-5678"
+        ));
+        let text = r#"{"type":"gate","op":{"type":"setup","url":"https://ntfy.sh/x","topic":"y"}}"#;
+        let command: WireCommand =
+            serde_json::from_str(text).expect("the wire carries the command");
+        assert!(matches!(
+            to_command(command),
+            Command::GateSetup { url, topic } if url == "https://ntfy.sh/x" && topic == "y"
+        ));
+    }
+
+    #[wasm_bindgen_test]
+    fn a_device_name_reaches_the_pairing_walk() {
+        let text = r#"{"type":"pair_name","name":"Laptop"}"#;
+        let command: WireCommand =
+            serde_json::from_str(text).expect("the wire carries the command");
+        assert!(matches!(
+            to_command(command),
+            Command::PairName(name) if name == "Laptop"
+        ));
+        let text = serde_json::to_string(&WireCommand::PairName {
+            name: "Laptop".into(),
+        })
+        .expect("the wire carries the command");
+        let back: WireCommand = serde_json::from_str(&text).expect("the wire reads it back");
+        assert_eq!(
+            back,
+            WireCommand::PairName {
+                name: "Laptop".into()
+            }
+        );
     }
 }
