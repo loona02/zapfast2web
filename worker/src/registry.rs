@@ -153,12 +153,16 @@ impl Registry {
 
     /// A join lands in the pending list with its code; the limits are one
     /// join per IP per window and three pending entries.
+    ///
+    /// A device already pending gets its code again: the browser polls the
+    /// join while it waits, and the code on its screen must not flicker
+    /// into a refusal between polls.
     pub fn join(&mut self, id: &str, name: &str, ip: &str, now_ms: u64) -> Option<String> {
         if !self.window_open(now_ms) || id.len() != 43 {
             return None;
         }
-        if self.pending.iter().any(|entry| entry.id == id) {
-            return None;
+        if let Some(entry) = self.pending.iter().find(|entry| entry.id == id) {
+            return Some(entry.sas.clone());
         }
         if self.pending.iter().filter(|entry| entry.ip == ip).count() >= JOINS_PER_IP {
             return None;
@@ -225,8 +229,10 @@ impl Registry {
     /// Hands out a challenge nonce; single use, sixty seconds, at most
     /// thirty per minute per device and sixty-four live.
     pub fn challenge(&mut self, device: &str, nonce: &[u8; 16], now_ms: u64) -> Option<String> {
+        // A nonce leaves the list when it expires, not a minute after: the
+        // live budget is for live nonces.
         self.challenges
-            .retain(|challenge| now_ms.saturating_sub(challenge.expires_at) < CHALLENGE_MS);
+            .retain(|challenge| now_ms < challenge.expires_at);
         if !self.enrolls(device) || self.challenges.len() >= CHALLENGES_MAX {
             return None;
         }
@@ -383,11 +389,68 @@ mod tests {
         assert_eq!(sas.len(), 9, "XXXX-XXXX");
         assert_eq!(sas.chars().nth(4), Some('-'));
         assert!(sas.chars().take(4).all(|c| c.is_ascii_digit()));
+        // The same device asks again: the same code, as the browser's poll
+        // does every few seconds.
+        assert_eq!(
+            registry.join(&key(2), "laptop", "10.0.0.1", now + 1),
+            Some(sas),
+            "a pending device gets its code again"
+        );
+        assert_eq!(registry.pending().len(), 1, "and is listed once");
+        // Another device from the same address: refused.
         assert!(
             registry
-                .join(&key(2), "again", "10.0.0.1", now + 1)
+                .join(&key(3), "again", "10.0.0.1", now + 2)
                 .is_none(),
             "one join per IP per window"
+        );
+    }
+
+    #[test]
+    fn a_pending_device_that_was_rejected_joins_afresh() {
+        let mut registry = Registry::from_devices(vec![super::Device {
+            id: key(1),
+            name: "first".into(),
+            at: 0,
+        }]);
+        let now = now_ms();
+        registry.invite(now);
+        let first = registry
+            .join(&key(2), "laptop", "10.0.0.1", now)
+            .expect("joined");
+        assert!(registry.reject(&first));
+        // Nothing is pending for it anymore, so the join is a new entry
+        // (the same code, derived from the same window secret and key).
+        assert_eq!(
+            registry.join(&key(2), "laptop", "10.0.0.1", now + 1),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn an_expired_nonce_leaves_the_live_list() {
+        let mut registry = Registry::from_devices(vec![super::Device {
+            id: key(1),
+            name: "first".into(),
+            at: 0,
+        }]);
+        let now = now_ms();
+        // The per-device minute is spent with thirty live nonces.
+        for seed in 0u8..30 {
+            assert!(
+                registry.challenge(&key(1), &[seed; 16], now).is_some(),
+                "nonce {seed} is issued"
+            );
+        }
+        assert!(
+            registry.challenge(&key(1), &[99u8; 16], now + 1).is_none(),
+            "thirty per minute per device"
+        );
+        assert!(
+            registry
+                .challenge(&key(1), &[99u8; 16], now + 61_000)
+                .is_some(),
+            "a minute later the expired ones are gone and the budget is back"
         );
     }
 
