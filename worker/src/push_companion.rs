@@ -3,9 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
 
 use worker::{
     durable_object, wasm_bindgen, wasm_bindgen_futures, DurableObject, Env, Method, Request,
@@ -25,11 +24,20 @@ const PRESENCE: &str = "presence";
 static REFUSED_TARGET: Once = Once::new();
 static REFUSED_SESSIONS: Once = Once::new();
 static REFUSED_SETUP: Once = Once::new();
+static REFUSED_RELAY_TICKET: Once = Once::new();
+static REFUSED_PRESENCE_TICKET: Once = Once::new();
+
+/// The close code and reason of a socket the object closes for a revoked
+/// device. The browser reconnects, its ticket request is refused, and the
+/// card says the device was unlinked.
+const UNLINKED: u16 = 4000;
+const UNLINKED_REASON: &str = "unlinked from another device";
 
 #[durable_object]
 pub struct PushCompanion {
     state: State,
-    sessions: Arc<AtomicUsize>,
+    /// The relay sockets: their book, and the handles a revoke closes.
+    sockets: Rc<RefCell<RelaySockets>>,
     companion: Rc<RefCell<Companion>>,
     alarm_ms: i64,
     /// Whether the alarm has been armed for this object's life.
@@ -52,7 +60,7 @@ impl DurableObject for PushCompanion {
             .map_or(30_000, |seconds| seconds.saturating_mul(1000));
         Self {
             state,
-            sessions: Arc::new(AtomicUsize::new(0)),
+            sockets: Rc::new(RefCell::new(RelaySockets::default())),
             companion: Rc::new(RefCell::new(Companion::new())),
             alarm_ms,
             armed: Cell::new(false),
@@ -80,7 +88,7 @@ impl DurableObject for PushCompanion {
             "/api/devices/reject-all" => self.devices_reject("/api/devices/reject-all", req).await,
             "/api/devices/revoke" => self.devices_revoke(req).await,
             "/ws/relay" => self.relay(&req),
-            "/ws/presence" => self.presence(),
+            "/ws/presence" => self.presence(&req),
             "/api/setup" => self.setup(req).await,
             "/api/presence-end" => self.presence_end().await,
             _ => Response::error("not found", 404),
@@ -117,9 +125,57 @@ impl DurableObject for PushCompanion {
     }
 }
 
-/// The answer when no gate could be loaded: a `404`, like every refusal.
+/// The answer when no gate could be loaded, or a socket's ticket did not
+/// verify: a `404`, like every refusal.
 fn none_gate() -> Result<Response> {
     Response::empty().map(|response| response.with_status(404))
+}
+
+/// The object's relay sockets: the book that caps them, and the live
+/// handles by id, so a revoke can close a device's sockets.
+#[derive(Default)]
+struct RelaySockets {
+    book: crate::sockets::Book,
+    live: HashMap<u64, WebSocket>,
+}
+
+impl RelaySockets {
+    /// Takes an accepted socket of `device` into the book: its id, and the
+    /// socket for its pump.
+    fn accepted(&mut self, device: &str, socket: WebSocket) -> (u64, WebSocket) {
+        let id = self.book.open(device);
+        self.live.insert(id, socket.clone());
+        (id, socket)
+    }
+
+    /// Ends the socket `id` when its pump ended. A socket a revoke already
+    /// closed has no handle left, and only leaves the book.
+    fn ended(&mut self, id: u64) {
+        self.live.remove(&id);
+        self.book.close(id);
+    }
+
+    /// Closes every socket of a revoked device: how many were open.
+    fn unlink(&mut self, device: &str) -> usize {
+        for id in self.book.of(device) {
+            if let Some(socket) = self.live.remove(&id) {
+                let _ = socket.close(Some(UNLINKED), Some(UNLINKED_REASON));
+            }
+        }
+        self.book.unlink(device)
+    }
+}
+
+/// Gives a relay socket's place back when its pump ends, however it ended.
+struct Slot {
+    id: u64,
+    sockets: Rc<RefCell<RelaySockets>>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.sockets.borrow_mut().ended(self.id);
+    }
 }
 
 impl PushCompanion {
@@ -213,7 +269,18 @@ impl PushCompanion {
         let Some(guard) = self.guard_rc() else {
             return none_gate();
         };
-        guard.revoke(&self.state, req).await
+        let revoked = guard.revoke(&self.state, req).await?;
+        if let Some(device) = &revoked.device {
+            // The line gives the count alone: a device id never reaches a log.
+            let closed = self.sockets.borrow_mut().unlink(device);
+            if closed > 0 {
+                log::info(
+                    "relay",
+                    &format!("Closed {closed} sockets of a device the owner unlinked"),
+                );
+            }
+        }
+        Ok(revoked.answer)
     }
     async fn claim(&self, req: Request) -> Result<Response> {
         let Some(guard) = self.guard_rc() else {
@@ -238,6 +305,17 @@ impl PushCompanion {
     }
 
     fn relay(&self, req: &Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        let Some(device) = guard.ticketed(req, "relay") else {
+            REFUSED_RELAY_TICKET.log(
+                Level::Warn,
+                "relay",
+                "Refused a socket whose ticket does not verify, expired, or names an unknown device",
+            );
+            return none_gate();
+        };
         let Some(target) = relay_target(req) else {
             REFUSED_TARGET.log(
                 Level::Warn,
@@ -246,24 +324,38 @@ impl PushCompanion {
             );
             return Response::error("the relay only opens WhatsApp endpoints", 403);
         };
-        let Some(slot) = relay::SessionSlot::take(&self.sessions) else {
-            REFUSED_SESSIONS.log(
-                Level::Warn,
-                "relay",
-                "Refused a socket, the session cap is reached",
-            );
+        if !self.sockets.borrow().book.admits(&device) {
+            REFUSED_SESSIONS.log(Level::Warn, "relay", "Refused a socket, a cap is reached");
             return Response::error("too many relay sessions, try again shortly", 429);
-        };
+        }
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         server.accept()?;
-        let session = relay::serve(target, server, slot);
+        let (id, server) = self.sockets.borrow_mut().accepted(&device, server);
+        let held = Slot {
+            id,
+            sockets: Rc::clone(&self.sockets),
+        };
+        let session = relay::serve(target, server, held);
         wasm_bindgen_futures::spawn_local(session);
         Response::from_websocket(client)
     }
 
-    fn presence(&self) -> Result<Response> {
+    fn presence(&self, req: &Request) -> Result<Response> {
+        let Some(guard) = self.guard_rc() else {
+            return none_gate();
+        };
+        let Some(device) = guard.ticketed(req, "presence") else {
+            REFUSED_PRESENCE_TICKET.log(
+                Level::Warn,
+                "presence",
+                "Refused a presence socket whose ticket does not verify, expired, or names an unknown device",
+            );
+            return none_gate();
+        };
         let WebSocketPair { client, server } = WebSocketPair::new()?;
-        self.state.accept_websocket_with_tags(&server, &[PRESENCE]);
+        // The device rides as a second tag, next to the one the count reads.
+        self.state
+            .accept_websocket_with_tags(&server, &[PRESENCE, device.as_str()]);
         let live = self.state.get_websockets_with_tag(PRESENCE).len();
         self.companion.borrow_mut().set_browsers(live);
         Response::from_websocket(client)

@@ -16,6 +16,8 @@ mod log;
 mod proxy;
 mod push_target;
 mod registry;
+// The relay sockets' book: caps by device, and the list a revoke closes.
+mod sockets;
 // The instance door runs on both targets: its cache, limiter and token
 // checks are plain Rust, and the host unit tests cover them.
 mod door;

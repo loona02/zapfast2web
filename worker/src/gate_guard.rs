@@ -16,6 +16,8 @@ use serde::Deserialize;
 use worker::{Request, Response, Result, State};
 
 use crate::crypto::{b64, now_ms as clock, unb64, Signing, Verifying, DEVICE_ID_LEN};
+use crate::door;
+use crate::gate::{self, Wanted};
 use crate::log::{Level, Once};
 use crate::registry::{Device, Registry};
 
@@ -30,6 +32,15 @@ static REFUSED_TOKEN: Once = Once::new();
 pub struct Guard {
     registry: Rc<RefCell<Registry>>,
     signing: Rc<Signing>,
+}
+
+/// What a revoke answers, and the device it removed when it removed one:
+/// the object closes that device's sockets.
+pub struct Revoked {
+    /// The owner's answer.
+    pub answer: Response,
+    /// The device that left the roster, `None` when the roster kept it.
+    pub device: Option<String>,
 }
 
 impl Guard {
@@ -213,6 +224,26 @@ impl Guard {
         Response::from_json(&serde_json::json!({ "ticket": ticket }))
     }
 
+    /// `/ws/relay` and `/ws/presence`: the device a socket's ticket names,
+    /// checked again inside the object with its own key and roster, so a
+    /// socket never opens on the Worker's word alone. `None` for a missing,
+    /// forged, expired or misused ticket, and for a device that left the
+    /// roster.
+    #[must_use]
+    pub fn ticketed(&self, req: &Request, socket: &'static str) -> Option<String> {
+        let wanted = Wanted::Socket(socket);
+        let value = door::presented_value(req, wanted);
+        let verifying = self.signing.public();
+        let state = self
+            .registry
+            .borrow()
+            .gate_state(&b64(verifying.as_bytes()));
+        match gate::presented(value.as_deref(), Some(&verifying), &state, wanted, clock()) {
+            gate::Presented::Candidate(credential) => Some(credential.device),
+            gate::Presented::Refused => None,
+        }
+    }
+
     /// Whether the request carries a valid session token; the device inside.
     pub fn opened(&self, req: &Request) -> Option<(String, Option<String>)> {
         let token = req
@@ -312,15 +343,16 @@ impl Guard {
 
     /// `POST /api/devices/revoke`: the owner removes an enrolled device. The
     /// roster change is stored. The last device stays, and the answer is
-    /// the refusal: the settings view says why.
-    pub async fn revoke(&self, state: &State, mut req: Request) -> Result<Response> {
+    /// the refusal: the settings view says why. A removed device is named
+    /// in the answer, so the object closes its sockets.
+    pub async fn revoke(&self, state: &State, mut req: Request) -> Result<Revoked> {
         if self.opened(&req).is_none() {
             REFUSED_TOKEN.log(
                 Level::Warn,
                 "gate",
                 "Refused a revoke without a session token",
             );
-            return refused();
+            return Ok(kept(refused()?));
         }
         let Some(Revoke { id }) = body(&mut req).await else {
             REFUSED_TOKEN.log(
@@ -328,7 +360,7 @@ impl Guard {
                 "gate",
                 "Refused a revoke, its body is unreadable",
             );
-            return refused();
+            return Ok(kept(refused()?));
         };
         if !self.registry.borrow_mut().revoke(&id) {
             REFUSED_TOKEN.log(
@@ -336,11 +368,14 @@ impl Guard {
                 "gate",
                 "Refused a revoke, the roster keeps that device",
             );
-            return refused();
+            return Ok(kept(refused()?));
         }
         let roster = self.registry.borrow().devices().to_vec();
         persist(state, "gate_devices", &roster).await?;
-        Response::from_json(&serde_json::json!({ "ok": true }))
+        Ok(Revoked {
+            answer: Response::from_json(&serde_json::json!({ "ok": true }))?,
+            device: Some(id),
+        })
     }
 
     /// `GET /api/devices`: the owner's view of the roster and the window.
@@ -377,6 +412,14 @@ async fn body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Option<T> {
 /// The `404` every refusal answers.
 fn refused() -> Result<Response> {
     Response::empty().map(|response| response.with_status(404))
+}
+
+/// A revoke that removed nothing: its refusal.
+const fn kept(answer: Response) -> Revoked {
+    Revoked {
+        answer,
+        device: None,
+    }
 }
 
 /// Writes the roster to storage; the key is written once, at claim.

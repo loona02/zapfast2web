@@ -315,7 +315,7 @@ pub enum Admission {
 /// string for a socket. A session token is never read from the URL, where
 /// it would outlive the request in logs and histories; a ticket lives a
 /// minute and opens one socket kind.
-fn presented_value(req: &Request, wanted: Wanted) -> Option<String> {
+pub fn presented_value(req: &Request, wanted: Wanted) -> Option<String> {
     match wanted {
         Wanted::Session => req
             .headers()

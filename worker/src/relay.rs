@@ -4,51 +4,16 @@
 
 //! Chat socket relay
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-
 use futures_util::StreamExt as _;
 use wasm_bindgen::JsCast as _;
 use worker::{Fetch, Method, Request, RequestInit, Result, Url, WebSocket, WebsocketEvent};
 
 const WHATSAPP_WEB_ORIGIN: &str = "https://web.whatsapp.com";
 
-// Bounds what a public worker URL can be made to hold open.
-const MAX_SESSIONS: usize = 4;
-
-pub struct SessionSlot {
-    sessions: Arc<AtomicUsize>,
-}
-
-impl SessionSlot {
-    pub fn take(sessions: &Arc<AtomicUsize>) -> Option<Self> {
-        let mut current = sessions.load(Ordering::SeqCst);
-        while current < MAX_SESSIONS {
-            match sessions.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    return Some(Self {
-                        sessions: Arc::clone(sessions),
-                    })
-                }
-                Err(observed) => current = observed,
-            }
-        }
-        None
-    }
-}
-
-impl Drop for SessionSlot {
-    fn drop(&mut self) {
-        self.sessions.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-pub async fn serve(target: Url, browser: WebSocket, _slot: SessionSlot) {
+/// Pumps one browser socket to its `WhatsApp` target. `held` is dropped when
+/// the pump ends, however it ended: the caller hands in what must be
+/// released then, the socket's place in the object's book.
+pub async fn serve<Held>(target: Url, browser: WebSocket, _held: Held) {
     enum Side {
         Browser,
         Whatsapp,
