@@ -1,0 +1,15 @@
+{
+  "files": [
+    "index_bg.wasm",
+    "index.js",
+    "index.d.ts"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "main": "index.js",
+  "name": "zapfast-web-worker",
+  "sideEffects": [
+    "./index.js"
+  ],
+  "type": "module",
+  "version": "0.2.0"
+}

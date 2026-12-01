@@ -1,12 +1,9 @@
 {
-  "name": "zapfast-web-worker",
+  "name": "zapfast-web-mirror-worker",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "worker-build --release",
-    "dev": "npm run build && wrangler dev",
-    "check": "cargo clippy --target wasm32-unknown-unknown --all-targets && cargo fmt --check",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
     "wrangler": "^4.164.0"
