@@ -100,6 +100,13 @@ impl GateCache {
         *self.last_fetch.borrow_mut() = now_ms;
     }
 
+    /// Records a fetch that failed: nothing is cached, since an empty gate
+    /// would refuse everything for a whole TTL, but the floor before the
+    /// next attempt starts here, so a flood does not fetch per request.
+    pub fn missed(&self, now_ms: u128) {
+        *self.last_fetch.borrow_mut() = now_ms;
+    }
+
     /// The key the cached gate came with; `None` until a gate was stored,
     /// or when the object published no usable key.
     #[must_use]
@@ -130,7 +137,7 @@ impl GateCache {
 }
 
 /// What the router does with an anonymous route.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// `/api/claim` may pass: nothing is enrolled yet.
     Claim,
@@ -330,6 +337,21 @@ mod tests {
         cache.store(gate_with(&["dev1"], 0), 5_000);
         assert!(!cache.may_refetch(10_000), "5 s since the last fetch");
         assert!(cache.may_refetch(15_001), "10 s since the last fetch");
+    }
+
+    #[test]
+    fn a_failed_fetch_caches_nothing_and_still_spends_the_floor() {
+        let cache = GateCache::new();
+        cache.store(gate_with(&["dev1"], 0), 5_000);
+        // The TTL ended, and the refetch failed: the stale gate is not
+        // fresh, so nothing is answered from the cache.
+        cache.missed(70_000);
+        assert!(cache.fresh(70_000).is_none(), "nothing fresh is cached");
+        assert!(
+            !cache.may_refetch(75_000),
+            "the failed fetch counts as the isolate's fetch"
+        );
+        assert!(cache.may_refetch(80_001), "until the floor passes");
     }
 
     #[test]

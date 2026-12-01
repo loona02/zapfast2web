@@ -61,7 +61,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 async fn router(req: Request, env: Env) -> Result<Response> {
     match door().admit(&req, &env).await {
         door::Admission::Proxy(_) => proxy::forward(req).await,
-        door::Admission::Instance(_) | door::Admission::Claim | door::Admission::Join => {
+        // Every instance route reaches the object, which settles it: the
+        // handshake's nonce and signature, the owner routes, the claim.
+        door::Admission::Instance(_)
+        | door::Admission::Handshake
+        | door::Admission::Claim
+        | door::Admission::Join => {
             let namespace = env.durable_object("PUSH_COMPANION")?;
             let stub = namespace.id_from_name("single")?.get_stub()?;
             stub.fetch_with_request(req).await

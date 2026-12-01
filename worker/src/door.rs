@@ -18,13 +18,16 @@ static REFUSED_IP: Once = Once::new();
 static REFUSED_FLOOD: Once = Once::new();
 static REFUSED_GATE: Once = Once::new();
 
-/// Every anonymous route, the only ones an unlinked device may call.
-const ANON_ROUTES: [&str; 4] = [
-    "/api/claim",
-    "/api/join",
-    "/api/session/challenge",
-    "/api/session",
+/// The two anonymous routes decided by the phase the cached gate names:
+/// the claim on an unclaimed instance, the join while a window is open.
+const PHASE_ROUTES: [(&str, Verdict); 2] = [
+    ("/api/claim", Verdict::Claim),
+    ("/api/join", Verdict::Window),
 ];
+
+/// The two anonymous routes of the session handshake. The object settles
+/// the nonce and the signature; the door only looks the device up.
+const HANDSHAKE_ROUTES: [&str; 2] = ["/api/session/challenge", "/api/session"];
 
 /// The DO routes, each with the credential it takes: a session token from
 /// the `Authorization` header, or a socket ticket from the `ticket` query
@@ -66,22 +69,33 @@ impl Door {
     /// cannot learn which check failed.
     pub async fn admit(&self, req: &Request, env: &Env) -> Admission {
         let route = req.path();
-        let method = req.method();
-        let now = u64::try_from(gate::now_ms()).unwrap_or(u64::MAX);
+        let clock = gate::now_ms();
+        let now = u64::try_from(clock).unwrap_or(u64::MAX);
         if route == "/api/proxy" {
             // The only Worker-held route; the credential is checked before
             // the body is read.
             return self
-                .credential(req, env, Wanted::Session, now)
+                .credential(req, env, Wanted::Session, clock, now)
                 .await
                 .map_or(Admission::Refuse, Admission::Proxy);
         }
-        if ANON_ROUTES.contains(&route.as_str()) && method == Method::Post {
-            return self.anonymous(&route, req, env).await;
+        if req.method() == Method::Post {
+            if let Some((_, phase)) = PHASE_ROUTES.iter().find(|(path, _)| *path == route) {
+                if self.allowance(req).is_none() {
+                    return Admission::Refuse;
+                }
+                return self.phase(*phase, env, clock).await;
+            }
+            if HANDSHAKE_ROUTES.contains(&route.as_str()) {
+                if self.allowance(req).is_none() {
+                    return Admission::Refuse;
+                }
+                return self.handshake(req, env, clock).await;
+            }
         }
         if let Some((_, wanted)) = DO_ROUTES.iter().find(|(path, _)| *path == route) {
             return self
-                .credential(req, env, *wanted, now)
+                .credential(req, env, *wanted, clock, now)
                 .await
                 .map_or(Admission::Refuse, Admission::Instance);
         }
@@ -89,43 +103,13 @@ impl Door {
         Admission::Assets
     }
 
-    /// The device behind a verified credential of the kind `wanted`; `None`
-    /// (and one log line per reason) for anything else.
-    async fn credential(
-        &self,
-        req: &Request,
-        env: &Env,
-        wanted: Wanted,
-        now: u64,
-    ) -> Option<String> {
-        let Some(value) = presented_value(req, wanted) else {
-            REFUSED_CREDENTIAL.log(
-                Level::Warn,
-                "door",
-                "Refused an instance route without a token",
-            );
-            return None;
-        };
-        let state = self.gate_state(env).await?;
-        let verifier = self.gate.verifier();
-        match gate::presented(Some(value.as_str()), verifier.as_ref(), &state, wanted, now) {
-            gate::Presented::Candidate(credential) => Some(credential.device),
-            gate::Presented::Refused => {
-                REFUSED_CREDENTIAL.log(
-                    Level::Warn,
-                    "door",
-                    "Refused a token that does not verify, expired, or names an unknown device",
-                );
-                None
-            }
-        }
-    }
-
-    /// The anonymous verdict, after the per-IP limiter and the body cap.
-    async fn anonymous(&self, route: &str, req: &Request, env: &Env) -> Admission {
+    /// The anonymous allowance: a known address inside its budget, and a
+    /// body the cap admits. `None`, with one log line per reason, when the
+    /// request is refused before anything else is read.
+    fn allowance(&self, req: &Request) -> Option<()> {
         let Ok(Some(ip)) = req.headers().get("CF-Connecting-IP") else {
             REFUSED_IP.log(Level::Warn, "door", "Refused a request without an address");
-            return Admission::Refuse;
+            return None;
         };
         let now = gate::now_ms();
         if !self.limiter.allow(&ip, now) {
@@ -134,7 +118,7 @@ impl Door {
                 "door",
                 "Refused an address over its anonymous allowance",
             );
-            return Admission::Refuse;
+            return None;
         }
         if let Ok(Some(length)) = req.headers().get("Content-Length") {
             let over = length
@@ -146,42 +130,137 @@ impl Door {
                     "door",
                     "Refused a request with an oversized body",
                 );
-                return Admission::Refuse;
+                return None;
             }
         }
-        self.gate_state(env)
-            .await
-            .map_or(
-                Admission::Refuse,
-                |state| match GateCache::anonymous_verdict(&state, now) {
-                    Verdict::Claim if route == "/api/claim" => Admission::Claim,
-                    Verdict::Window if route == "/api/join" => Admission::Join,
-                    Verdict::Claim | Verdict::Window => {
-                        REFUSED_ANON.log(
-                            Level::Warn,
-                            "door",
-                            "Refused an anonymous route outside its phase",
-                        );
-                        Admission::Refuse
-                    }
-                    Verdict::Refuse => {
-                        REFUSED_ANON.log(
-                            Level::Warn,
-                            "door",
-                            "Refused an anonymous route on a claimed instance",
-                        );
-                        Admission::Refuse
-                    }
-                },
-            )
+        Some(())
     }
 
-    /// The cached gate, or the one the binding just answered.
-    async fn gate_state(&self, env: &Env) -> Option<Gate> {
-        let now = gate::now_ms();
+    /// The claim and the join pass only in the phase the cached gate names;
+    /// outside it the object is not asked.
+    async fn phase(&self, phase: Verdict, env: &Env, now: u128) -> Admission {
+        let Some(state) = self.gate_state(env, now).await else {
+            return Admission::Refuse;
+        };
+        match (GateCache::anonymous_verdict(&state, now), phase) {
+            (Verdict::Claim, Verdict::Claim) => Admission::Claim,
+            (Verdict::Window, Verdict::Window) => Admission::Join,
+            _ => {
+                REFUSED_ANON.log(
+                    Level::Warn,
+                    "door",
+                    "Refused an anonymous route outside its phase",
+                );
+                Admission::Refuse
+            }
+        }
+    }
+
+    /// The handshake routes: the object settles the nonce and the signature,
+    /// so the door only checks that the named device is on the roster, which
+    /// keeps an unknown device from costing an object request.
+    async fn handshake(&self, req: &Request, env: &Env, clock: u128) -> Admission {
+        let Some(device) = named_device(req).await else {
+            REFUSED_ANON.log(
+                Level::Warn,
+                "door",
+                "Refused a handshake whose body names no device",
+            );
+            return Admission::Refuse;
+        };
+        let Some(admission) = self
+            .settled(env, clock, |state| {
+                state.enrolls(&device).then_some(Admission::Handshake)
+            })
+            .await
+        else {
+            REFUSED_ANON.log(
+                Level::Warn,
+                "door",
+                "Refused a handshake for a device that is not enrolled",
+            );
+            return Admission::Refuse;
+        };
+        admission
+    }
+
+    /// The device behind a verified credential of the kind `wanted`; `None`
+    /// (and one log line per reason) for anything else.
+    async fn credential(
+        &self,
+        req: &Request,
+        env: &Env,
+        wanted: Wanted,
+        clock: u128,
+        now: u64,
+    ) -> Option<String> {
+        let Some(value) = presented_value(req, wanted) else {
+            REFUSED_CREDENTIAL.log(
+                Level::Warn,
+                "door",
+                "Refused an instance route without a token",
+            );
+            return None;
+        };
+        let found = self
+            .settled(env, clock, |state| {
+                self.verified(&value, state, wanted, now)
+            })
+            .await;
+        if found.is_none() {
+            REFUSED_CREDENTIAL.log(
+                Level::Warn,
+                "door",
+                "Refused a token that does not verify, expired, or names an unknown device",
+            );
+        }
+        found
+    }
+
+    /// The device `value` opens under `state`, or `None` when it does not
+    /// verify, has expired, was issued for another kind, or names a device
+    /// the roster does not hold.
+    fn verified(&self, value: &str, state: &Gate, wanted: Wanted, now: u64) -> Option<String> {
+        let verifier = self.gate.verifier();
+        match gate::presented(Some(value), verifier.as_ref(), state, wanted, now) {
+            gate::Presented::Candidate(credential) => Some(credential.device),
+            gate::Presented::Refused => None,
+        }
+    }
+
+    /// What `check` finds in the cached gate. A miss on a fresh gate
+    /// triggers one refetch, within the floor, and a miss on the fetched
+    /// gate is final: a device the owner just linked is not in a gate
+    /// cached before the approval, and a forged token costs one refetch
+    /// per ten seconds at most.
+    async fn settled<T>(
+        &self,
+        env: &Env,
+        now: u128,
+        check: impl Fn(&Gate) -> Option<T>,
+    ) -> Option<T> {
+        let Some(cached) = self.gate.fresh(now) else {
+            let state = self.gate_state(env, now).await?;
+            return check(&state);
+        };
+        if let Some(found) = check(&cached) {
+            return Some(found);
+        }
+        let state = self.refetch(env, now).await?;
+        check(&state)
+    }
+
+    /// The cached gate when fresh, else one fetch within the floor.
+    async fn gate_state(&self, env: &Env, now: u128) -> Option<Gate> {
         if let Some(state) = self.gate.fresh(now) {
             return Some(state);
         }
+        self.refetch(env, now).await
+    }
+
+    /// The gate as the binding answers it now, fresh or not; a cooling-down
+    /// floor still applies.
+    async fn refetch(&self, env: &Env, now: u128) -> Option<Gate> {
         if !self.gate.may_refetch(now) {
             REFUSED_GATE.log(
                 Level::Warn,
@@ -190,9 +269,19 @@ impl Door {
             );
             return None;
         }
-        let state = fetch_gate(env).await;
-        self.gate.store(state.clone(), now);
-        Some(state)
+        if let Some(state) = fetch_gate_inner(env).await {
+            self.gate.store(state.clone(), now);
+            return Some(state);
+        }
+        // Not cached: an empty gate would refuse everything for a whole
+        // TTL. The floor still starts here.
+        self.gate.missed(now);
+        REFUSED_GATE.log(
+            Level::Warn,
+            "door",
+            "Refused a request, the gate did not answer",
+        );
+        None
     }
 }
 
@@ -213,6 +302,8 @@ pub enum Admission {
     Claim,
     /// `/api/join` while a window is open.
     Join,
+    /// A handshake route for a device on the roster: the object settles it.
+    Handshake,
     /// Anything without a credential worth answering: `404`, empty.
     Refuse,
     /// The static assets.
@@ -241,13 +332,16 @@ fn presented_value(req: &Request, wanted: Wanted) -> Option<String> {
     }
 }
 
-/// Fetches the gate state through the binding; a failure is an empty gate,
-/// which refuses everything anonymous and every token.
-async fn fetch_gate(env: &Env) -> Gate {
-    fetch_gate_inner(env).await.unwrap_or_default()
+/// The device a handshake body names, read from a copy so the request
+/// itself reaches the object unread.
+async fn named_device(req: &Request) -> Option<String> {
+    let mut peek = req.clone().ok()?;
+    let body: serde_json::Value = peek.json().await.ok()?;
+    body.get("device")?.as_str().map(str::to_owned)
 }
 
-/// The fetch half, split so a failure can be told apart from an empty gate.
+/// Fetches the gate state through the binding; `None` when it did not
+/// answer, so the caller can refuse without caching the failure.
 async fn fetch_gate_inner(env: &Env) -> Option<Gate> {
     let stub = env
         .durable_object("PUSH_COMPANION")
@@ -271,12 +365,20 @@ mod tests {
     use crate::crypto::{Signing, Verifying};
     use crate::gate::{self, Gate, Kind, Presented, Wanted};
 
+    /// A door whose cache holds `state`, fetched a moment ago.
+    fn door_holding(state: Gate) -> Door {
+        let door = Door::new();
+        door.gate.store(state, gate::now_ms());
+        door
+    }
+
     #[test]
     fn a_door_starts_with_no_gate_and_refuses_anonymous_work() {
         // The host build has no Env to fetch a gate through, so the tests
         // cover the pure halves: the cache, the limiter, the token shape,
         // and the verdicts live in gate.rs's own tests.
-        let _door = Door::new();
+        let door = Door::new();
+        assert!(door.gate.fresh(gate::now_ms()).is_none());
         assert_eq!(crate::log::host_of("https://a.example/"), "a.example");
     }
 
@@ -316,6 +418,60 @@ mod tests {
     }
 
     #[test]
+    fn the_anonymous_routes_split_into_phases_and_the_handshake() {
+        // The handshake must not depend on the phase: it runs on a claimed
+        // instance with no window, which is when every enrolled device
+        // starts, and right after the first claim while the cache still
+        // says the instance is unclaimed.
+        for route in super::HANDSHAKE_ROUTES {
+            assert!(
+                super::PHASE_ROUTES.iter().all(|(path, _)| *path != route),
+                "{route} is not a phase route"
+            );
+        }
+        let phases: Vec<&str> = super::PHASE_ROUTES.iter().map(|(path, _)| *path).collect();
+        assert_eq!(phases, ["/api/claim", "/api/join"]);
+        assert_eq!(
+            super::PHASE_ROUTES
+                .iter()
+                .map(|(_, phase)| *phase)
+                .collect::<Vec<_>>(),
+            [gate::Verdict::Claim, gate::Verdict::Window]
+        );
+    }
+
+    #[test]
+    fn a_cached_roster_decides_the_handshake() {
+        // The device the owner linked a moment ago is not in a gate cached
+        // before the approval: the roster lookup misses, and the door asks
+        // for a refetch it cannot make on the host.
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let before = Gate {
+            key: crate::crypto::b64(signing.public().as_bytes()),
+            devices: vec!["owner".into()],
+            window_until: 0,
+        };
+        let door = door_holding(before.clone());
+        let check = |state: &Gate| state.enrolls("laptop").then_some(Admission::Handshake);
+        assert!(
+            door.gate.fresh(gate::now_ms()).is_some(),
+            "the cache is fresh"
+        );
+        assert_eq!(check(&before), None, "the cached roster does not hold it");
+        let after = Gate {
+            devices: vec!["owner".into(), "laptop".into()],
+            ..before
+        };
+        assert_eq!(
+            check(&after),
+            Some(Admission::Handshake),
+            "the fetched roster does"
+        );
+    }
+
+    #[test]
     fn a_gate_key_verifies_what_the_door_reads() {
         // The door hands the token and the cached verifier to the gate; the
         // pair is what one request settles.
@@ -334,5 +490,16 @@ mod tests {
             gate::presented(Some(&token), Some(&verifier), &gate, Wanted::Socket("relay"), now),
             Presented::Candidate(credential) if credential.kind == Kind::Ticket
         ));
+        // The same through the door's own check, against the cached gate.
+        let door = door_holding(gate);
+        assert_eq!(
+            door.verified(
+                &token,
+                &door.gate.fresh(gate::now_ms()).expect("fresh"),
+                Wanted::Socket("relay"),
+                now
+            ),
+            Some("dev1".into())
+        );
     }
 }
