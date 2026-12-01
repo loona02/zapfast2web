@@ -5,7 +5,7 @@
 //! The instance's public door: which route may pass, with what credential,
 //! before any body is read or any object is fetched.
 
-use crate::gate::{self, Gate, GateCache, Limiter, Presented, Verdict};
+use crate::gate::{self, Gate, GateCache, Limiter, Verdict, Wanted};
 use crate::log::{Level, Once};
 use worker::{Env, Method, Request, Response, Result};
 
@@ -26,16 +26,22 @@ const ANON_ROUTES: [&str; 4] = [
     "/api/session",
 ];
 
-/// The DO routes a session token opens, plus the token routes themselves.
-const DO_ROUTES: [&str; 8] = [
-    "/api/ws-ticket",
-    "/ws/relay",
-    "/ws/presence",
-    "/api/setup",
-    "/api/presence-end",
-    "/api/devices",
-    "/api/devices/invite",
-    "/internal/gate",
+/// The DO routes, each with the credential it takes: a session token from
+/// the `Authorization` header, or a socket ticket from the `ticket` query
+/// parameter.
+const DO_ROUTES: [(&str, Wanted); 12] = [
+    ("/api/ws-ticket", Wanted::Session),
+    ("/ws/relay", Wanted::Socket("relay")),
+    ("/ws/presence", Wanted::Socket("presence")),
+    ("/api/setup", Wanted::Session),
+    ("/api/presence-end", Wanted::Session),
+    ("/api/devices", Wanted::Session),
+    ("/api/devices/invite", Wanted::Session),
+    ("/api/devices/approve", Wanted::Session),
+    ("/api/devices/reject", Wanted::Session),
+    ("/api/devices/reject-all", Wanted::Session),
+    ("/api/devices/revoke", Wanted::Session),
+    ("/internal/gate", Wanted::Session),
 ];
 
 /// The gate state and the per-IP limiter of this isolate.
@@ -61,41 +67,58 @@ impl Door {
     pub async fn admit(&self, req: &Request, env: &Env) -> Admission {
         let route = req.path();
         let method = req.method();
+        let now = u64::try_from(gate::now_ms()).unwrap_or(u64::MAX);
         if route == "/api/proxy" {
             // The only Worker-held route; the credential is checked before
             // the body is read.
-            let Presented::Candidate(credential) = credential(req) else {
-                REFUSED_CREDENTIAL.log(
-                    Level::Warn,
-                    "door",
-                    "Refused the proxy without a session token",
-                );
-                return Admission::Refuse;
-            };
-            if !self.enrolled(&credential.device, env).await {
-                return Admission::Refuse;
-            }
-            return Admission::Proxy(credential.kind, credential.device);
+            return self
+                .credential(req, env, Wanted::Session, now)
+                .await
+                .map_or(Admission::Refuse, Admission::Proxy);
         }
         if ANON_ROUTES.contains(&route.as_str()) && method == Method::Post {
             return self.anonymous(&route, req, env).await;
         }
-        if DO_ROUTES.contains(&route.as_str()) {
-            let Presented::Candidate(credential) = credential(req) else {
-                REFUSED_CREDENTIAL.log(
-                    Level::Warn,
-                    "door",
-                    "Refused an instance route without a token",
-                );
-                return Admission::Refuse;
-            };
-            if !self.enrolled(&credential.device, env).await {
-                return Admission::Refuse;
-            }
-            return Admission::Instance(credential.kind, credential.device);
+        if let Some((_, wanted)) = DO_ROUTES.iter().find(|(path, _)| *path == route) {
+            return self
+                .credential(req, env, *wanted, now)
+                .await
+                .map_or(Admission::Refuse, Admission::Instance);
         }
         // Anything else: the assets, which need no credential.
         Admission::Assets
+    }
+
+    /// The device behind a verified credential of the kind `wanted`; `None`
+    /// (and one log line per reason) for anything else.
+    async fn credential(
+        &self,
+        req: &Request,
+        env: &Env,
+        wanted: Wanted,
+        now: u64,
+    ) -> Option<String> {
+        let Some(value) = presented_value(req, wanted) else {
+            REFUSED_CREDENTIAL.log(
+                Level::Warn,
+                "door",
+                "Refused an instance route without a token",
+            );
+            return None;
+        };
+        let state = self.gate_state(env).await?;
+        let verifier = self.gate.verifier();
+        match gate::presented(Some(value.as_str()), verifier.as_ref(), &state, wanted, now) {
+            gate::Presented::Candidate(credential) => Some(credential.device),
+            gate::Presented::Refused => {
+                REFUSED_CREDENTIAL.log(
+                    Level::Warn,
+                    "door",
+                    "Refused a token that does not verify, expired, or names an unknown device",
+                );
+                None
+            }
+        }
     }
 
     /// The anonymous verdict, after the per-IP limiter and the body cap.
@@ -171,16 +194,11 @@ impl Door {
         self.gate.store(state.clone(), now);
         Some(state)
     }
+}
 
-    /// Whether the gate knows the device; a miss refetches once, because the
-    /// roster may have grown since the cache filled.
-    async fn enrolled(&self, device: &str, env: &Env) -> bool {
-        if let Some(state) = self.gate_state(env).await {
-            if state.enrolls(device) {
-                return true;
-            }
-        }
-        false
+impl Default for Door {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -188,9 +206,9 @@ impl Door {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
     /// `/api/proxy` with a session token: the Worker handles it.
-    Proxy(gate::Kind, String),
-    /// A DO route with a token.
-    Instance(gate::Kind, String),
+    Proxy(String),
+    /// A DO route with its credential: the device the token was issued to.
+    Instance(String),
     /// `/api/claim` on an unclaimed instance.
     Claim,
     /// `/api/join` while a window is open.
@@ -201,12 +219,26 @@ pub enum Admission {
     Assets,
 }
 
-/// Reads and splits the `Authorization` header the browser presented.
-fn credential(req: &Request) -> Presented {
-    let Ok(Some(header)) = req.headers().get("Authorization") else {
-        return Presented::Refused;
-    };
-    gate::presented(&header)
+/// The token a request presents for the credential its route wants: the
+/// bearer of the `Authorization` header, or the `ticket` of the query
+/// string for a socket. A session token is never read from the URL, where
+/// it would outlive the request in logs and histories; a ticket lives a
+/// minute and opens one socket kind.
+fn presented_value(req: &Request, wanted: Wanted) -> Option<String> {
+    match wanted {
+        Wanted::Session => req
+            .headers()
+            .get("Authorization")
+            .ok()
+            .flatten()
+            .and_then(|header| header.strip_prefix("Bearer ").map(str::to_owned)),
+        Wanted::Socket(_) => req
+            .url()
+            .ok()?
+            .query_pairs()
+            .find(|(name, _)| name == "ticket")
+            .map(|(_, value)| value.into_owned()),
+    }
 }
 
 /// Fetches the gate state through the binding; a failure is an empty gate,
@@ -236,6 +268,8 @@ pub fn refused() -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::{Admission, Door};
+    use crate::crypto::{Signing, Verifying};
+    use crate::gate::{self, Gate, Kind, Presented, Wanted};
 
     #[test]
     fn a_door_starts_with_no_gate_and_refuses_anonymous_work() {
@@ -250,7 +284,55 @@ mod tests {
     fn an_admission_is_plain_data() {
         // The enum carries no lifetime beyond its device string, so the
         // router can match on it without holding the request.
-        let admission = Admission::Claim;
-        assert_eq!(admission, Admission::Claim);
+        let admission = Admission::Proxy("dev1".into());
+        assert_eq!(admission, Admission::Proxy("dev1".into()));
+    }
+
+    #[test]
+    fn every_object_route_names_its_credential() {
+        // The four owner routes the settings view calls are door routes:
+        // left out, the assets fallback would answer them with the app.
+        let paths: Vec<&str> = super::DO_ROUTES.iter().map(|(path, _)| *path).collect();
+        for owner in [
+            "/api/devices/approve",
+            "/api/devices/reject",
+            "/api/devices/reject-all",
+            "/api/devices/revoke",
+        ] {
+            assert!(paths.contains(&owner), "{owner}");
+        }
+        assert_eq!(paths.len(), 12, "no route is listed twice");
+    }
+
+    #[test]
+    fn the_sockets_take_tickets_and_the_rest_sessions() {
+        for (path, wanted) in super::DO_ROUTES {
+            match path {
+                "/ws/relay" => assert_eq!(wanted, Wanted::Socket("relay")),
+                "/ws/presence" => assert_eq!(wanted, Wanted::Socket("presence")),
+                other => assert_eq!(wanted, Wanted::Session, "{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_key_verifies_what_the_door_reads() {
+        // The door hands the token and the cached verifier to the gate; the
+        // pair is what one request settles.
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let now = crate::crypto::now_ms();
+        let gate = Gate {
+            key: crate::crypto::b64(signing.public().as_bytes()),
+            devices: vec!["dev1".into()],
+            window_until: 0,
+        };
+        let verifier = Verifying::from_key(&gate.key).expect("the published key parses");
+        let token = signing.ticket("dev1", "relay", now);
+        assert!(matches!(
+            gate::presented(Some(&token), Some(&verifier), &gate, Wanted::Socket("relay"), now),
+            Presented::Candidate(credential) if credential.kind == Kind::Ticket
+        ));
     }
 }

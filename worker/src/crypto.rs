@@ -114,6 +114,17 @@ impl Verifying {
         Self { public }
     }
 
+    /// The verifier for a key the gate published, base64url; `None` when
+    /// the text is not a raw Ed25519 public key.
+    #[must_use]
+    pub fn from_key(text: &str) -> Option<Self> {
+        let public = unb64(text)?;
+        if public.len() != DEVICE_ID_LEN {
+            return None;
+        }
+        Some(Self { public })
+    }
+
     /// The raw public key, the device identity the browser keeps.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
@@ -152,6 +163,13 @@ impl Verifying {
             return None;
         }
         if claims.d.is_empty() || claims.d.len() > 86 {
+            return None;
+        }
+        if claims
+            .u
+            .as_ref()
+            .is_some_and(|use_| use_.is_empty() || use_.len() > 16)
+        {
             return None;
         }
         Some((claims.d, claims.u))
@@ -276,6 +294,20 @@ mod tests {
             unreachable!("generation never fails")
         };
         assert_eq!(signing.public().as_bytes().len(), DEVICE_ID_LEN);
+    }
+
+    #[test]
+    fn a_published_key_parses_once_and_junk_does_not() {
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let published = super::b64(signing.public().as_bytes());
+        let verifier = super::Verifying::from_key(&published).expect("a published key parses");
+        assert_eq!(verifier.as_bytes(), signing.public().as_bytes());
+        let short: String = published.chars().take(42).collect();
+        for junk in ["", "not a key", "AAAA", short.as_str()] {
+            assert!(super::Verifying::from_key(junk).is_none(), "{junk:?}");
+        }
     }
 
     #[test]

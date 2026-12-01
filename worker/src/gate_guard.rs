@@ -198,7 +198,8 @@ impl Guard {
         }
     }
 
-    /// `POST /api/ws-ticket`: a session token buys a socket ticket.
+    /// `POST /api/ws-ticket`: a session token buys a socket ticket for the
+    /// socket kind the query names, `relay` unless it says `presence`.
     pub fn ticket(&self, req: &Request) -> Result<Response> {
         let Some((device, _)) = self.opened(req) else {
             REFUSED_TOKEN.log(
@@ -208,7 +209,7 @@ impl Guard {
             );
             return refused();
         };
-        let ticket = self.signing.ticket(&device, "relay", clock());
+        let ticket = self.signing.ticket(&device, ticket_use(req), clock());
         Response::from_json(&serde_json::json!({ "ticket": ticket }))
     }
 
@@ -416,6 +417,25 @@ struct Approve {
 #[derive(Deserialize)]
 struct Revoke {
     id: String,
+}
+
+/// The socket kind a ticket request names: `presence` when the query says
+/// so, `relay` for every other value and for none.
+fn ticket_use(req: &Request) -> &'static str {
+    let asked = req
+        .url()
+        .ok()
+        .and_then(|url| {
+            url.query_pairs()
+                .find(|(name, _)| name == "use")
+                .map(|(_, value)| value.into_owned())
+        })
+        .is_some_and(|value| value == "presence");
+    if asked {
+        "presence"
+    } else {
+        "relay"
+    }
 }
 
 /// Sixteen fresh bytes for a nonce.

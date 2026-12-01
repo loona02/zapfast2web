@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use worker::{event, Context, Env, Request, Response, Result};
 
 mod allowlist;
@@ -33,18 +36,32 @@ mod runtime;
 #[cfg(target_family = "wasm")]
 mod transport;
 
+thread_local! {
+    /// The isolate's one door. The gate cache and the per-IP buckets are
+    /// meant to outlive a request; a door built per request would fetch the
+    /// gate on every call and limit nothing.
+    static DOOR: RefCell<Option<Rc<door::Door>>> = const { RefCell::new(None) };
+}
+
+/// The isolate's door, built on the first request that needs it.
+fn door() -> Rc<door::Door> {
+    DOOR.with(|held| {
+        Rc::clone(
+            held.borrow_mut()
+                .get_or_insert_with(|| Rc::new(door::Door::new())),
+        )
+    })
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     router(req, env).await
 }
 
 async fn router(req: Request, env: Env) -> Result<Response> {
-    // One door per isolate: the gate cache and the per-IP buckets live only
-    // as long as the isolate, which is the stated bound.
-    let door = door::Door::new();
-    match door.admit(&req, &env).await {
-        door::Admission::Proxy(_, _) => proxy::forward(req).await,
-        door::Admission::Instance(_, _) | door::Admission::Claim | door::Admission::Join => {
+    match door().admit(&req, &env).await {
+        door::Admission::Proxy(_) => proxy::forward(req).await,
+        door::Admission::Instance(_) | door::Admission::Claim | door::Admission::Join => {
             let namespace = env.durable_object("PUSH_COMPANION")?;
             let stub = namespace.id_from_name("single")?.get_stub()?;
             stub.fetch_with_request(req).await

@@ -12,9 +12,9 @@
 use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use serde::Deserialize;
+
+use crate::crypto::Verifying;
 
 /// How long a cached gate stays fresh before the next request refetches it.
 const GATE_TTL_MS: u128 = 60_000;
@@ -57,9 +57,11 @@ impl Gate {
     }
 }
 
-/// One isolate's cache of the gate, refreshed through the binding.
+/// One isolate's cache of the gate, refreshed through the binding. The
+/// verifying key travels with the state, parsed once per fetch.
 pub struct GateCache {
     state: RefCell<Option<(Gate, u128)>>,
+    verifier: RefCell<Option<Verifying>>,
     last_fetch: RefCell<u128>,
 }
 
@@ -69,6 +71,7 @@ impl GateCache {
     pub const fn new() -> Self {
         Self {
             state: RefCell::new(None),
+            verifier: RefCell::new(None),
             last_fetch: RefCell::new(0),
         }
     }
@@ -92,8 +95,16 @@ impl GateCache {
     /// recorded: the caller decides whether to try again, and this method is
     /// only called with an answer in hand.
     pub fn store(&self, gate: Gate, now_ms: u128) {
+        *self.verifier.borrow_mut() = Verifying::from_key(&gate.key);
         *self.state.borrow_mut() = Some((gate, now_ms));
         *self.last_fetch.borrow_mut() = now_ms;
+    }
+
+    /// The key the cached gate came with; `None` until a gate was stored,
+    /// or when the object published no usable key.
+    #[must_use]
+    pub fn verifier(&self) -> Option<Verifying> {
+        self.verifier.borrow().clone()
     }
 
     /// Whether the isolate may refetch now; a flood must not fetch per
@@ -188,26 +199,7 @@ fn bucket_of(ip: &str) -> String {
     ip.to_owned()
 }
 
-/// A session token: `zs1.<payload>.<signature>`, both `base64url`,
-/// or the same with the `zt1` prefix for a socket ticket.
-///
-/// The signature covers the exact payload bytes, so the verifier rebuilds the
-/// signed text and asks `WebCrypto` to verify it. Parsing here only splits the
-/// three parts and checks the payload's device and expiry; the signature is
-/// checked by the caller, who owns the `WebCrypto` code.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Credential<'a> {
-    /// `zs1` or `zt1`: which kind of token this is.
-    pub kind: Kind,
-    /// The device id the token was issued to.
-    pub device: String,
-    /// When the token expires, epoch milliseconds.
-    pub expires_ms: u64,
-    /// For tickets: the socket kind the ticket opens.
-    pub r#use: &'a str,
-}
-
-/// The kind of credential a browser presented.
+/// The kind of credential a route takes.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
     /// A 30 minute session token, `zs1`.
@@ -216,81 +208,77 @@ pub enum Kind {
     Ticket,
 }
 
-impl Kind {
-    /// The literal the token starts with.
-    #[must_use]
-    pub const fn prefix(self) -> &'static str {
-        match self {
-            Self::Session => "zs1.",
-            Self::Ticket => "zt1.",
-        }
-    }
+/// What one route asks the caller to present.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Wanted {
+    /// A session token, from the `Authorization` header.
+    Session,
+    /// A socket ticket of the named use, from the `ticket` query parameter:
+    /// a browser cannot set headers on a WebSocket upgrade.
+    Socket(&'static str),
 }
 
-/// What the parts of an Authorization header amount to.
+/// A token the gate's key verified: what the caller is allowed to be.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Credential {
+    /// `zs1` or `zt1`: which kind of token this is.
+    pub kind: Kind,
+    /// The device id the token was issued to.
+    pub device: String,
+    /// For tickets: the socket kind the ticket opens.
+    pub r#use: Option<String>,
+}
+
+/// What a presented token amounts to.
 #[derive(Debug)]
 pub enum Presented {
-    /// A token whose shape, device and expiry are worth a signature check.
-    Candidate(Credential<'static>),
-    /// Anything else: wrong scheme, wrong prefix, unparsable, expired.
+    /// Verified against the gate's key, live, and enrolled.
+    Candidate(Credential),
+    /// Anything else: wrong scheme, wrong kind, forged, expired, unknown.
     Refused,
 }
 
-/// Reads a `Bearer zs1.…` or `Bearer zt1.…` header value.
+/// Verifies what a caller presented against the gate, for one route.
 ///
-/// No signature here: a `Candidate` is only a claim, and the verifier decides.
+/// The signature is checked first, with the key the object published, then
+/// the expiry inside the token, then the kind the route wants, and last the
+/// roster. A miss at any step is the same `Refused`: the caller learns
+/// nothing about which check it failed.
 #[must_use]
-pub fn presented(header: &str) -> Presented {
-    let Some(token) = header.strip_prefix("Bearer ") else {
+pub fn presented(
+    value: Option<&str>,
+    verifier: Option<&Verifying>,
+    gate: &Gate,
+    wanted: Wanted,
+    now_ms: u64,
+) -> Presented {
+    let Some(value) = value else {
         return Presented::Refused;
     };
-    let kind = if token.starts_with(Kind::Session.prefix()) {
+    let Some(verifier) = verifier else {
+        // No key was ever published: nothing can verify.
+        return Presented::Refused;
+    };
+    let Some((device, r#use)) = verifier.open_token(value, now_ms) else {
+        return Presented::Refused;
+    };
+    let kind = if value.starts_with("zs1.") {
         Kind::Session
-    } else if token.starts_with(Kind::Ticket.prefix()) {
-        Kind::Ticket
     } else {
-        return Presented::Refused;
+        Kind::Ticket
     };
-    let rest = &token[4..];
-    let Some((payload, _signature)) = rest.split_once('.') else {
-        return Presented::Refused;
+    let fits = match wanted {
+        Wanted::Session => kind == Kind::Session && r#use.is_none(),
+        Wanted::Socket(socket) => kind == Kind::Ticket && r#use.as_deref() == Some(socket),
     };
-    let Ok(payload) = URL_SAFE_NO_PAD.decode(payload) else {
-        return Presented::Refused;
-    };
-    // The payload is the object's own JSON; a field set to a weird type is a
-    // malformed token, not an attack worth distinguishing in a log.
-    let Ok(claims) = serde_json::from_slice::<Payload>(&payload) else {
-        return Presented::Refused;
-    };
-    if claims.d.is_empty()
-        || claims.d.len() > 86
-        || claims.u.as_ref().is_some_and(|use_| use_.len() > 16)
-    {
+    if !fits || !gate.enrolls(&device) {
         return Presented::Refused;
     }
-    Credential {
+    Presented::Candidate(Credential {
         kind,
-        device: claims.d,
-        expires_ms: claims.exp,
-        r#use: Box::leak(claims.u.unwrap_or_default().into_boxed_str()),
-    }
-    .into()
-}
-
-impl From<Credential<'static>> for Presented {
-    fn from(credential: Credential<'static>) -> Self {
-        Self::Candidate(credential)
-    }
-}
-
-/// The JSON the object signs inside every token.
-#[derive(Deserialize)]
-struct Payload {
-    d: String,
-    exp: u64,
-    #[serde(default)]
-    u: Option<String>,
+        device,
+        r#use,
+    })
 }
 
 /// The current epoch in milliseconds; the clock every check shares.
@@ -303,15 +291,8 @@ pub fn now_ms() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{bucket_of, presented, Gate, GateCache, Kind, Limiter, Presented, Verdict};
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine as _;
-
-    /// Whether an expiry is still ahead; the production check arrives with
-    /// the signature verifier of the next commit.
-    fn alive(expires_ms: u64, now_ms: u128) -> bool {
-        now_ms < u128::from(expires_ms)
-    }
+    use super::{bucket_of, presented, Gate, GateCache, Kind, Limiter, Presented, Verdict, Wanted};
+    use crate::crypto::{b64, Signing};
 
     fn gate_with(devices: &[&str], window_until: u64) -> Gate {
         Gate {
@@ -319,6 +300,18 @@ mod tests {
             devices: devices.iter().map(|dev| (*dev).to_owned()).collect(),
             window_until,
         }
+    }
+
+    /// A gate published by `signing`, enrolling the first device its key
+    /// pair names, so a token of that pair verifies against it.
+    fn gate_of(signing: &Signing, devices: &[&str]) -> Gate {
+        let mut gate = gate_with(devices, 0);
+        gate.key = b64(signing.public().as_bytes());
+        gate
+    }
+
+    fn verifier_of(gate: &Gate) -> crate::crypto::Verifying {
+        crate::crypto::Verifying::from_key(&gate.key).expect("the gate's key is an Ed25519 key")
     }
 
     #[test]
@@ -391,30 +384,158 @@ mod tests {
     }
 
     #[test]
-    fn a_session_token_parses_with_its_device_and_expiry() {
-        let payload = URL_SAFE_NO_PAD.encode(r#"{"d":"dev1","exp":2000000}"#);
-        let header = format!("Bearer zs1.{payload}.{payload}");
-        match presented(&header) {
+    fn a_session_token_opens_for_an_enrolled_device() {
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let now = crate::crypto::now_ms();
+        let token = signing.session_token("dev1", now);
+        let gate = gate_of(&signing, &["dev1"]);
+        let verifier = verifier_of(&gate);
+        match presented(Some(&token), Some(&verifier), &gate, Wanted::Session, now) {
             Presented::Candidate(credential) => {
                 assert_eq!(credential.kind, Kind::Session);
                 assert_eq!(credential.device, "dev1");
-                assert_eq!(credential.expires_ms, 2_000_000);
-                assert!(alive(2_000_000, 1_999_999));
-                assert!(!alive(2_000_000, 2_000_000));
+                assert_eq!(credential.r#use, None);
             }
-            Presented::Refused => {
-                unreachable!("a well formed token must parse");
-            }
+            Presented::Refused => unreachable!("a token the gate signed must open"),
         }
     }
 
     #[test]
+    fn a_ticket_opens_only_the_socket_it_names() {
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let now = crate::crypto::now_ms();
+        let ticket = signing.ticket("dev1", "relay", now);
+        let gate = gate_of(&signing, &["dev1"]);
+        let verifier = verifier_of(&gate);
+        let opens = |wanted| {
+            matches!(
+                presented(Some(&ticket), Some(&verifier), &gate, wanted, now),
+                Presented::Candidate(credential) if credential.kind == Kind::Ticket
+                    && credential.r#use.as_deref() == Some("relay")
+            )
+        };
+        assert!(opens(Wanted::Socket("relay")));
+        assert!(
+            !opens(Wanted::Socket("presence")),
+            "the ticket is for relay"
+        );
+        assert!(!opens(Wanted::Session), "a ticket is no session");
+        // The other way round: a session token opens no socket.
+        let session = signing.session_token("dev1", now);
+        assert!(matches!(
+            presented(
+                Some(&session),
+                Some(&verifier),
+                &gate,
+                Wanted::Socket("relay"),
+                now
+            ),
+            Presented::Refused
+        ));
+    }
+
+    #[test]
+    fn a_forged_expired_or_unknown_token_is_refused() {
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let Some(other) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let now = crate::crypto::now_ms();
+        let gate = gate_of(&signing, &["dev1"]);
+        let verifier = verifier_of(&gate);
+        let refused = |value: &str| {
+            matches!(
+                presented(Some(value), Some(&verifier), &gate, Wanted::Session, now),
+                Presented::Refused
+            )
+        };
+        // Signed by another gate.
+        assert!(refused(&other.session_token("dev1", now)));
+        // Tampered with.
+        let token = signing.session_token("dev1", now);
+        assert!(refused(&format!("{token}x")));
+        // Live and signed, but for a device the roster does not know.
+        assert!(refused(&signing.session_token("dev2", now)));
+        // Expired.
+        assert!(matches!(
+            presented(
+                Some(&token),
+                Some(&verifier),
+                &gate,
+                Wanted::Session,
+                now + crate::crypto::SESSION_MS
+            ),
+            Presented::Refused
+        ));
+        // Nothing presented, or no key to verify with.
+        assert!(matches!(
+            presented(None, Some(&verifier), &gate, Wanted::Session, now),
+            Presented::Refused
+        ));
+        assert!(matches!(
+            presented(Some(&token), None, &gate, Wanted::Session, now),
+            Presented::Refused
+        ));
+    }
+
+    #[test]
+    fn a_stored_gate_keeps_its_verifying_key() {
+        let cache = GateCache::new();
+        assert!(cache.verifier().is_none(), "nothing was fetched yet");
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let gate = gate_of(&signing, &["dev1"]);
+        cache.store(gate, 1_000);
+        let verifier = cache.verifier().expect("the key came with the gate");
+        let now = crate::crypto::now_ms();
+        assert!(matches!(
+            presented(
+                Some(&signing.session_token("dev1", now)),
+                Some(&verifier),
+                &cache.fresh(1_000).expect("fresh"),
+                Wanted::Session,
+                now
+            ),
+            Presented::Candidate(_)
+        ));
+    }
+
+    #[test]
     fn junk_is_refused_without_a_panic() {
-        assert!(matches!(presented(""), Presented::Refused));
-        assert!(matches!(presented("Basic abc"), Presented::Refused));
-        assert!(matches!(presented("Bearer zs1"), Presented::Refused));
-        assert!(matches!(presented("Bearer zs1.no.dot"), Presented::Refused));
-        assert!(matches!(presented("Bearer zs1.!!.no"), Presented::Refused));
-        assert!(matches!(presented("Bearer zs1.W10.w"), Presented::Refused));
+        let Some(signing) = Signing::generate() else {
+            unreachable!("generation never fails")
+        };
+        let gate = gate_of(&signing, &["dev1"]);
+        let verifier = verifier_of(&gate);
+        let now = crate::crypto::now_ms();
+        for value in [
+            "",
+            "Basic abc",
+            "zs1",
+            "zs1.no.dot",
+            "zs1.!!.no",
+            "zs1.W10.w",
+            "zt1.W10.w",
+            "xx1.W10.w",
+        ] {
+            assert!(matches!(
+                presented(Some(value), Some(&verifier), &gate, Wanted::Session, now),
+                Presented::Refused
+            ));
+        }
+        // A key that is not an Ed25519 public key verifies nothing.
+        let broken = Gate {
+            key: "not a key".into(),
+            devices: vec!["dev1".into()],
+            window_until: 0,
+        };
+        assert!(crate::crypto::Verifying::from_key(&broken.key).is_none());
     }
 }
