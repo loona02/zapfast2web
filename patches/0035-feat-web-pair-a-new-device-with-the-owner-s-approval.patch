@@ -1,0 +1,1846 @@
+From 0bfa142aff36658c257080cd8b6790cd4a46c501 Mon Sep 17 00:00:00 2001
+From: Z User <z@container>
+Date: Tue, 1 Dec 2026 01:16:19 +0000
+Subject: [PATCH] feat(web): pair a new device with the owner's approval
+
+The web backend held a device identity and a token mind, but nothing
+ever called them: a fresh profile could not join an instance, and no
+device could hold a session. The pairing walk now runs beside the
+backend loop: it claims an unclaimed instance once, polls the join
+every 5 seconds while the card is visible (10 minutes at most), and
+runs the session handshake every 3 seconds after a join. The login
+card shows the walk's state, the code to compare with the owner's
+screen, and the name the device joins with.
+
+The gate operations ride the wire under a field. As a newtype variant
+around another tagged enum both tags were called `type`, so the worker
+dropped every owner operation as an unknown command.
+---
+ src/app.rs            |  32 ++++
+ src/backend.rs        |  35 ++++
+ src/backend/worker.rs |  17 ++
+ src/backend_web.rs    | 207 ++++++++++++++++++++++-
+ src/identity.rs       | 150 ++++++++++-------
+ src/lib.rs            |   5 +-
+ src/model.rs          |   2 +
+ src/pairing.rs        | 380 ++++++++++++++++++++++++++++++++++++++++++
+ src/pairing/web.rs    | 380 ++++++++++++++++++++++++++++++++++++++++++
+ src/transport/web.rs  |  26 +--
+ src/ui/login.rs       | 105 +++++++++++-
+ src/wasm_support.rs   |  85 +++++++---
+ 12 files changed, 1316 insertions(+), 108 deletions(-)
+ create mode 100644 src/pairing.rs
+ create mode 100644 src/pairing/web.rs
+
+diff --git a/src/app.rs b/src/app.rs
+index dd8b21d..b1f2e3d 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -463,6 +463,18 @@ fn composer_link(text: &str) -> Option<String> {
+ pub struct App {
+     pub dirs: AppDirs,
+     pub settings: Settings,
++    /// The pairing walk's state for the login card, once the backend says.
++    pub pairing_state: Option<crate::pairing::PairingState>,
++    /// The owner's pairing view: roster, pending entries, window deadline.
++    pub gate_roster: Option<(
++        Vec<crate::pairing::RosterDevice>,
++        Vec<crate::pairing::PendingEntry>,
++        u64,
++    )>,
++    /// The push companion's QR and link state, for the settings view.
++    pub companion: Option<(Option<String>, String)>,
++    /// The name this device joins the instance with, edited on the card.
++    pub device_name: String,
+     /// Writes settings and the account roster on a thread of its own, so
+     /// a save never stalls the window; flushed at exit and before a suspend.
+     #[cfg(not(target_family = "wasm"))]
+@@ -1627,6 +1639,10 @@ impl App {
+         let mut app = Self {
+             dirs,
+             settings,
++            pairing_state: None,
++            gate_roster: None,
++            companion: None,
++            device_name: crate::pairing::default_device_name(),
+             locale,
+             settings_dirty: false,
+             last_settings_save: Instant::now(),
+@@ -3951,6 +3967,21 @@ impl App {
+                 self.apply_backend_event(Event::Chats(chats), live);
+             }
+             Event::Link(status) => self.handle_link(status, live),
++            Event::Pairing(state) => {
++                // The login card reads this state when it replaces the QR;
++                // the app holds it so the card can redraw without asking.
++                self.pairing_state = Some(state);
++            }
++            Event::GateRoster {
++                devices,
++                pending,
++                window_until,
++            } => {
++                self.gate_roster = Some((devices, pending, window_until));
++            }
++            Event::Companion { qr, state } => {
++                self.companion = Some((qr, state));
++            }
+             Event::Me {
+                 id,
+                 lid,
+@@ -10275,6 +10306,7 @@ impl App {
+                 self.mark_settings_dirty();
+             }
+             Action::Reconnect => self.backend.send(Command::Reconnect),
++            Action::PairName(name) => self.backend.send(Command::PairName(name)),
+             Action::StartOverArchive => {
+                 self.dialog = None;
+                 self.backend.send(Command::StartOverArchive);
+diff --git a/src/backend.rs b/src/backend.rs
+index 31c5b93..c409741 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1049,6 +1049,27 @@ pub enum Command {
+         success: bool,
+     },
+     PairWithPhone(String),
++    /// The name the pairing walk joins with, changed on the login card.
++    PairName(String),
++    /// The owner opens the device pairing window.
++    GateInvite,
++    /// Polls the owner's pairing view: pending entries and the roster.
++    GatePoll,
++    /// Links the pending device whose code matches.
++    GateApprove(String),
++    /// Rejects the pending entry whose code matches.
++    GateReject(String),
++    /// Rejects every pending entry and closes the window.
++    GateRejectAll,
++    /// Unlinks an enrolled device.
++    GateRevoke(String),
++    /// Saves the push target the companion dials.
++    GateSetup {
++        url: String,
++        topic: String,
++    },
++    /// Asks for the companion's link state and QR.
++    GateCompanionStatus,
+     /// Unlinks the device remotely and locally.
+     Unlink,
+     /// Unlinks this account and deletes its local folders.
+@@ -1304,6 +1325,20 @@ pub enum Event {
+         error: Option<String>,
+     },
+     Link(LinkStatus),
++    /// The device pairing walk's state: what the login card should show.
++    Pairing(crate::pairing::PairingState),
++    /// The owner's pairing view: the roster, the pending entries, and the
++    /// window's deadline.
++    GateRoster {
++        devices: Vec<crate::pairing::RosterDevice>,
++        pending: Vec<crate::pairing::PendingEntry>,
++        window_until: u64,
++    },
++    /// The push companion's link state and QR, for the settings view.
++    Companion {
++        qr: Option<String>,
++        state: String,
++    },
+     /// Linked account identity.
+     Me {
+         id: String,
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 0e4954f..3e40b38 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -8810,6 +8810,23 @@ impl Worker {
+                     .map_err(|error| error.to_string())
+                 });
+             }
++            Command::PairName(_) => {
++                // Only the web backend pairs devices; nothing to name here.
++            }
++            Command::GateInvite
++            | Command::GatePoll
++            | Command::GateRejectAll
++            | Command::GateCompanionStatus
++            | Command::GateApprove(_)
++            | Command::GateReject(_)
++            | Command::GateRevoke(_)
++            | Command::GateSetup { .. } => {
++                // Device pairing is a browser feature: the native backend
++                // has no instance door to ask.
++                self.emit(Event::Error(
++                    "Device pairing lives in the web backend only".to_owned(),
++                ));
++            }
+             Command::PairWithPhone(phone) => {
+                 let Some(client) = self.client.clone() else {
+                     self.emit(Event::Error("Not connected to WhatsApp yet".to_owned()));
+diff --git a/src/backend_web.rs b/src/backend_web.rs
+index b84b357..71669d7 100644
+--- a/src/backend_web.rs
++++ b/src/backend_web.rs
+@@ -18,6 +18,8 @@ use super::classify::{
+ };
+ use super::{Command, Event, LinkStatus, read_sync::ReadSync};
+ use crate::model::{Chat, ChatKind, Contact, Delivery, MediaState, MentionRef, Message};
++use crate::pairing::PairingState;
++use crate::pairing::web::{DeviceName, Stop, Walk};
+ use crate::time::Instant;
+ use whatsapp_rust::pair_code::PairCodeOptions;
+ use whatsapp_rust::prelude::wa;
+@@ -227,6 +229,31 @@ fn worker_bridge(waker: &Waker) -> Option<Backend> {
+             let wire = match command {
+                 Command::Reconnect => Some(wire::WireCommand::Reconnect),
+                 Command::Unlink => Some(wire::WireCommand::Unlink),
++                Command::PairName(name) => Some(wire::WireCommand::PairName { name }),
++                Command::GateInvite => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::Invite,
++                }),
++                Command::GatePoll => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::Poll,
++                }),
++                Command::GateApprove(sas) => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::Approve { sas },
++                }),
++                Command::GateReject(sas) => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::Reject { sas },
++                }),
++                Command::GateRejectAll => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::RejectAll,
++                }),
++                Command::GateRevoke(id) => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::Revoke { id },
++                }),
++                Command::GateSetup { url, topic } => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::Setup { url, topic },
++                }),
++                Command::GateCompanionStatus => Some(wire::WireCommand::Gate {
++                    op: wire::GateOp::CompanionStatus,
++                }),
+                 Command::PairWithPhone(phone) => Some(wire::WireCommand::PairWithPhone { phone }),
+                 Command::Shutdown => Some(wire::WireCommand::Shutdown),
+                 Command::SendText { chat, text, .. } => {
+@@ -352,6 +379,12 @@ struct LoopState {
+     qr: Option<String>,
+     pair_code: Option<String>,
+     pairing_phone: Option<String>,
++    /// The device pairing walk: its last reported state, its stop switch,
++    /// the name its next join sends, and where it reports.
++    pairing_state: Option<PairingState>,
++    walk: Option<Stop>,
++    device_name: DeviceName,
++    walk_tx: tokio::sync::mpsc::UnboundedSender<PairingState>,
+ }
+ 
+ impl LoopState {
+@@ -360,6 +393,7 @@ impl LoopState {
+         events: std::sync::mpsc::Sender<Event>,
+         waker: Waker,
+         commands: tokio::sync::mpsc::UnboundedSender<Command>,
++        walk_tx: tokio::sync::mpsc::UnboundedSender<PairingState>,
+     ) -> Self {
+         let me_pn = archive.meta("me_pn").ok().flatten();
+         let me_lid = archive.meta("me_lid").ok().flatten();
+@@ -388,6 +422,10 @@ impl LoopState {
+             qr: None,
+             pair_code: None,
+             pairing_phone: None,
++            pairing_state: None,
++            walk: None,
++            device_name: DeviceName::new(crate::pairing::default_device_name()),
++            walk_tx,
+         }
+     }
+ 
+@@ -397,6 +435,38 @@ impl LoopState {
+         }
+     }
+ 
++    /// Starts the pairing walk; a running one is stopped first. The first
++    /// walk knows whether the device was enrolled before, so a refusal
++    /// reads as a revoke; a walk started by "Try again" does not, so it
++    /// waits for a window.
++    fn start_walk(&mut self, known: bool) {
++        self.stop_walk();
++        let stop = Stop::new();
++        let walk = Walk::new(
++            self.device_name.clone(),
++            known,
++            self.walk_tx.clone(),
++            stop.clone(),
++        );
++        self.walk = Some(stop);
++        wasm_bindgen_futures::spawn_local(walk.run());
++    }
++
++    /// Ends the running walk, if any.
++    fn stop_walk(&mut self) {
++        if let Some(stop) = self.walk.take() {
++            stop.stop();
++        }
++    }
++
++    /// Whether the device is enrolled in the instance: only then is the
++    /// WhatsApp client worth reconnecting.
++    fn enrolled(&self) -> bool {
++        self.pairing_state
++            .as_ref()
++            .is_some_and(PairingState::shows_qr)
++    }
++
+     fn unlinked(&self) -> LinkStatus {
+         LinkStatus::Unlinked {
+             qr: self.qr.clone(),
+@@ -2234,13 +2304,27 @@ async fn run(
+     // Loop's own sender for spawned sends and read-sync results; the
+     // outer channel stays the page's.
+     let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel();
+-    let mut state = LoopState::new(archive, events.clone(), waker.clone(), loop_tx.clone());
++    // The pairing walk reports its states here; the loop keeps the sender
++    // so the channel never closes under it.
++    let (walk_tx, mut walk_rx) = tokio::sync::mpsc::unbounded_channel();
++    let mut state = LoopState::new(
++        archive,
++        events.clone(),
++        waker.clone(),
++        loop_tx.clone(),
++        walk_tx,
++    );
+     if state.me_pn.is_some() || state.me_lid.is_some() {
+         let event = state.me_event();
+         state.emit(event);
+     }
+     state.emit_contacts();
+     state.emit_chats();
++    // A token held here, or a WhatsApp link in the store, means the device
++    // was enrolled before: a refusal from the instance is then a revoke.
++    let known =
++        crate::wasm_support::session_header(js_sys::Date::now()).is_some() || state.me_pn.is_some();
++    state.start_walk(known);
+     // One select arm drains both channels.
+     let forward = async move {
+         while let Some(command) = commands.recv().await {
+@@ -2251,6 +2335,19 @@ async fn run(
+ 
+     loop {
+         tokio::select! {
++            reported = walk_rx.recv() => {
++                if let Some(reported) = reported {
++                    if state.pairing_state.as_ref() != Some(&reported) {
++                        state.pairing_state = Some(reported.clone());
++                        state.emit(Event::Pairing(reported.clone()));
++                    }
++                    // Every enrolled report comes with a token held: the
++                    // client's backoff ends now, not at its next attempt.
++                    if reported.shows_qr() && crate::wasm_support::session_header(js_sys::Date::now()).is_some() {
++                        handle.client().reconnect_immediately().await;
++                    }
++                }
++            }
+             event = wa_rx.recv() => {
+                 let Some(event) = event else { break };
+                 match event {
+@@ -2303,12 +2400,22 @@ async fn run(
+             command = loop_rx.recv() => {
+                 match command {
+                     Some(Command::Shutdown) | None => {
++                        state.stop_walk();
+                         let _ = handle.shutdown().await;
+                         waker.wake();
+                         break;
+                     }
+                     Some(Command::Reconnect) => {
+-                        handle.client().reconnect().await;
++                        if state.enrolled() {
++                            handle.client().reconnect().await;
++                        } else {
++                            // "Try again" on the pairing card: the walk
++                            // starts over, and waits for a window.
++                            state.start_walk(false);
++                        }
++                    }
++                    Some(Command::PairName(name)) => {
++                        state.device_name.set(&name);
+                     }
+                     Some(Command::Unlink) => {
+                         // Logged-out clears this side either way; the
+@@ -2502,6 +2609,11 @@ pub mod wire {
+         Error {
+             error: String,
+         },
++        /// The gate's answers: the pairing state, the owner's view, the
++        /// companion.
++        Gate {
++            event: GateEvent,
++        },
+     }
+ 
+     /// A download state as it crosses the wire, the model's own states
+@@ -2736,6 +2848,28 @@ pub mod wire {
+                 Event::Error(error) => Some(Self::Error {
+                     error: error.clone(),
+                 }),
++                Event::Pairing(state) => Some(Self::Gate {
++                    event: GateEvent::Pairing {
++                        state: state.clone(),
++                    },
++                }),
++                Event::GateRoster {
++                    devices,
++                    pending,
++                    window_until,
++                } => Some(Self::Gate {
++                    event: GateEvent::Roster {
++                        devices: devices.clone(),
++                        pending: pending.clone(),
++                        window_until: *window_until,
++                    },
++                }),
++                Event::Companion { qr, state } => Some(Self::Gate {
++                    event: GateEvent::Companion {
++                        qr: qr.clone(),
++                        state: state.clone(),
++                    },
++                }),
+                 _ => None,
+             }
+         }
+@@ -2794,16 +2928,85 @@ pub mod wire {
+                     state: state.into(),
+                 },
+                 Self::Error { error } => Event::Error(error),
++                Self::Gate { event } => match event {
++                    GateEvent::Pairing { state } => Event::Pairing(state),
++                    GateEvent::Roster {
++                        devices,
++                        pending,
++                        window_until,
++                    } => Event::GateRoster {
++                        devices,
++                        pending,
++                        window_until,
++                    },
++                    GateEvent::Companion { qr, state } => Event::Companion { qr, state },
++                    GateEvent::Refused => Event::Error(TOKEN_REFUSED.to_owned()),
++                },
+             }
+         }
+     }
+ 
++    /// What the card says when the instance refused the owner's token: it
++    /// expired, or the device was unlinked meanwhile.
++    const TOKEN_REFUSED: &str = "The instance refused this device, link it again";
++
++    /// One owner operation on the gate: the pairing window, the roster,
++    /// the pending entries, and the push target.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    #[serde(tag = "type", rename_all = "snake_case")]
++    pub enum GateOp {
++        /// Opens the two-minute pairing window.
++        Invite,
++        /// Asks for the roster and the pending entries.
++        Poll,
++        /// Links the pending device whose code matches.
++        Approve { sas: String },
++        /// Rejects the pending entry whose code matches.
++        Reject { sas: String },
++        /// Rejects every pending entry.
++        RejectAll,
++        /// Unlinks an enrolled device.
++        Revoke { id: String },
++        /// Saves the push target the companion dials.
++        Setup { url: String, topic: String },
++        /// Asks for the companion's link state and QR.
++        CompanionStatus,
++    }
++
++    /// The gate's answers, mapped back to backend events.
++    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++    #[serde(tag = "type", rename_all = "snake_case")]
++    pub enum GateEvent {
++        /// The owner's view: roster, pending entries, window deadline.
++        Roster {
++            devices: Vec<crate::pairing::RosterDevice>,
++            pending: Vec<crate::pairing::PendingEntry>,
++            window_until: u64,
++        },
++        /// The pairing walk's state, for the login card.
++        Pairing { state: crate::pairing::PairingState },
++        /// The companion's QR and link state.
++        Companion { qr: Option<String>, state: String },
++        /// A gate call was refused: the token expired or the device left.
++        Refused,
++    }
++
+     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+     #[serde(tag = "type", rename_all = "snake_case")]
+     pub enum WireCommand {
+         Reconnect,
+         Unlink,
+         Shutdown,
++        /// The owner's gate operations, routed by the worker host. The
++        /// operation rides under a field: two tags in one object would both
++        /// be called `type`, and the second would hide the first.
++        Gate {
++            op: GateOp,
++        },
++        /// The name the pairing walk joins with, changed on the card.
++        PairName {
++            name: String,
++        },
+         PairWithPhone {
+             phone: String,
+         },
+diff --git a/src/identity.rs b/src/identity.rs
+index 4989272..d3e7373 100644
+--- a/src/identity.rs
++++ b/src/identity.rs
+@@ -8,10 +8,10 @@
+ //! The private key never leaves the browser's IndexedDB store: the plan's
+ //! constraint that nothing is typed, pasted, or remembered. The public key
+ //! is the device id the instance enrolls.
+-
+-use std::future::Future;
+-use std::pin::Pin;
+-use std::rc::Rc;
++//!
++//! IndexedDB and WebCrypto exist on the window and on the worker scope
++//! alike, and the backend runs in either: every call goes through
++//! [`host`], which picks the scope it runs in.
+ 
+ use anyhow::anyhow;
+ use base64::Engine as _;
+@@ -33,6 +33,7 @@ pub struct Identity {
+ 
+ /// The loaded key pair: a WebCrypto key the browser keeps non-extractable,
+ /// plus the public half exported raw for the wire.
++#[derive(Clone)]
+ pub struct Loaded {
+     /// The identity this browser profile presents.
+     pub identity: Identity,
+@@ -46,16 +47,15 @@ impl Loaded {
+     ///
+     /// # Errors
+     ///
+-    /// WebCrypto refused the sign call: the key was not for signing.
++    /// WebCrypto refused the sign call: the key was not for signing, or no
++    /// scope offers a crypto object.
+     pub async fn sign(&self, text: &str) -> anyhow::Result<Vec<u8>> {
+-        let window = web_sys::window().ok_or_else(|| anyhow!("no window to sign with"))?;
+-        let crypto = window
+-            .crypto()
+-            .map_err(|error| anyhow!("no crypto: {error:?}"))?;
+-        let subtle = crypto.subtle();
++        let crypto = host()?.crypto()?;
++        let algorithm = algorithm()?;
+         let data = js_sys::Uint8Array::from(text.as_bytes());
+-        let promise = subtle
+-            .sign_with_object_and_buffer_source(&algorithm(), &self.key, &data)
++        let promise = crypto
++            .subtle()
++            .sign_with_object_and_buffer_source(&algorithm, &self.key, &data)
+             .map_err(|error| anyhow!("could not start the sign: {error:?}"))?;
+         let signature = JsFuture::from(promise)
+             .await
+@@ -74,6 +74,41 @@ pub struct Session {
+     pub expires_at: f64,
+ }
+ 
++/// The scope this code runs in: the page, or the worker the backend loop
++/// moved to. Both own an IndexedDB and a crypto object.
++enum Host {
++    Window(web_sys::Window),
++    Worker(web_sys::WorkerGlobalScope),
++}
++
++impl Host {
++    fn indexed_db(&self) -> anyhow::Result<Option<web_sys::IdbFactory>> {
++        let found = match self {
++            Self::Window(window) => window.indexed_db(),
++            Self::Worker(scope) => scope.indexed_db(),
++        };
++        found.map_err(|error| anyhow!("no IndexedDB: {error:?}"))
++    }
++
++    fn crypto(&self) -> anyhow::Result<web_sys::Crypto> {
++        let crypto = match self {
++            Self::Window(window) => window.crypto(),
++            Self::Worker(scope) => scope.crypto(),
++        };
++        crypto.map_err(|error| anyhow!("no crypto: {error:?}"))
++    }
++}
++
++/// The scope this code runs in.
++fn host() -> anyhow::Result<Host> {
++    if let Some(window) = web_sys::window() {
++        return Ok(Host::Window(window));
++    }
++    let scope = crate::wasm_support::worker_scope()
++        .map_err(|_| anyhow!("neither a window nor a worker holds the identity"))?;
++    Ok(Host::Worker(scope))
++}
++
+ /// Resolves when an IndexedDB request succeeds, with its result; an error
+ /// answer rejects. IndexedDB predates promises on requests, so this is the
+ /// bridge: a one-shot channel wired into the request's events.
+@@ -104,14 +139,29 @@ async fn done(request: web_sys::IdbRequest) -> anyhow::Result<wasm_bindgen::JsVa
+ ///
+ /// IndexedDB or WebCrypto failed: no identity can be held.
+ pub async fn load_or_create() -> anyhow::Result<Loaded> {
+-    let window = web_sys::window().ok_or_else(|| anyhow!("no window for the identity"))?;
+-    let indexed = window
+-        .indexed_db()
+-        .map_err(|error| anyhow!("no IndexedDB: {error:?}"))?
++    let host = host()?;
++    let indexed = host
++        .indexed_db()?
+         .ok_or_else(|| anyhow!("IndexedDB is not available"))?;
+     let open = indexed
+         .open("zapfast")
+         .map_err(|error| anyhow!("could not open the store: {error:?}"))?;
++    // A fresh profile has no store yet: the version change from nothing to
++    // the first version is where the object store is created.
++    let upgrade = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
++        move |event: web_sys::Event| {
++            let created = event
++                .target()
++                .and_then(|target| target.dyn_into::<web_sys::IdbOpenDbRequest>().ok())
++                .and_then(|request| request.result().ok())
++                .and_then(|result| result.dyn_into::<web_sys::IdbDatabase>().ok())
++                .and_then(|database| database.create_object_store(STORE).ok());
++            if created.is_none() {
++                log::warn!("Could not create the device store");
++            }
++        },
++    );
++    open.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
+     let base = done(open.into()).await?;
+     let database = base
+         .dyn_into::<web_sys::IdbDatabase>()
+@@ -147,12 +197,10 @@ pub async fn load_or_create() -> anyhow::Result<Loaded> {
+ 
+     // A fresh profile: generate, insert with add, and let a concurrent tab
+     // win the race; the loser re-reads below.
+-    let crypto = window
+-        .crypto()
+-        .map_err(|error| anyhow!("no crypto: {error:?}"))?;
+-    let subtle = crypto.subtle();
+-    let algorithm = algorithm();
+-    let generate = subtle
++    let crypto = host.crypto()?;
++    let algorithm = algorithm()?;
++    let generate = crypto
++        .subtle()
+         .generate_key_with_object(&algorithm, false, &usages())
+         .map_err(|error| anyhow!("could not generate the identity: {error:?}"))?;
+     let pair = JsFuture::from(generate)
+@@ -190,12 +238,9 @@ pub async fn load_or_create() -> anyhow::Result<Loaded> {
+ 
+ /// The raw public half of a key pair, base64url.
+ async fn public_of(pair: &web_sys::CryptoKey) -> anyhow::Result<String> {
+-    let window = web_sys::window().ok_or_else(|| anyhow!("no window to export with"))?;
+-    let crypto = window
+-        .crypto()
+-        .map_err(|error| anyhow!("no crypto: {error:?}"))?;
+-    let subtle = crypto.subtle();
+-    let exported = subtle
++    let exported = host()?
++        .crypto()?
++        .subtle()
+         .export_key("raw", pair)
+         .map_err(|error| anyhow!("could not export the public half: {error:?}"))?;
+     let buffer = JsFuture::from(exported)
+@@ -205,12 +250,12 @@ async fn public_of(pair: &web_sys::CryptoKey) -> anyhow::Result<String> {
+     Ok(URL_SAFE_NO_PAD.encode(bytes.to_vec()))
+ }
+ 
+-/// The Ed25519 parameters WebCrypto generates with.
+-fn algorithm() -> js_sys::Object {
++/// The Ed25519 parameters WebCrypto generates and signs with.
++fn algorithm() -> anyhow::Result<js_sys::Object> {
+     let algorithm = js_sys::Object::new();
+     js_sys::Reflect::set(&algorithm, &"name".into(), &"Ed25519".into())
+-        .expect("setting a name on a fresh object cannot fail");
+-    algorithm
++        .map_err(|error| anyhow!("could not name the algorithm: {error:?}"))?;
++    Ok(algorithm)
+ }
+ 
+ /// The usages the generated key carries: sign only.
+@@ -220,15 +265,8 @@ fn usages() -> js_sys::Array {
+     usages
+ }
+ 
+-/// One pending answer from the instance, resolved by the caller's executor.
+-pub type Boxed<T> = Pin<Box<dyn Future<Output = T>>>;
+-
+-/// The future that loads the identity, boxed for the app's event loop.
+-pub fn boxed_load() -> Boxed<anyhow::Result<Loaded>> {
+-    Box::pin(async { load_or_create().await })
+-}
+-
+-/// Keeps a token and its expiry; renews are the app's business.
++/// Keeps a token and its expiry; renews are the walk's business.
++#[derive(Debug, Default)]
+ pub struct TokenMind {
+     session: Option<Session>,
+ }
+@@ -236,11 +274,12 @@ pub struct TokenMind {
+ impl TokenMind {
+     /// A mind with no session yet.
+     #[must_use]
+-    pub fn new() -> Self {
++    pub const fn new() -> Self {
+         Self { session: None }
+     }
+ 
+-    /// Whether the held token is still worth sending.
++    /// Whether the held token is still worth sending: it has more than a
++    /// minute left, so a call made now finishes before it lapses.
+     #[must_use]
+     pub fn live(&self, now_ms: f64) -> bool {
+         self.session
+@@ -267,22 +306,6 @@ impl TokenMind {
+     }
+ }
+ 
+-impl Default for TokenMind {
+-    fn default() -> Self {
+-        Self::new()
+-    }
+-}
+-
+-/// The shared identity of this page: loaded once, held by the app.
+-#[derive(Clone)]
+-pub struct Shared(pub Rc<Loaded>);
+-
+-/// The duration the browser waits between join polls, in seconds.
+-pub const JOIN_POLL_SECONDS: f64 = 5.0;
+-
+-/// The duration between handshake retries, in seconds.
+-pub const HANDSHAKE_RETRY_SECONDS: f64 = 3.0;
+-
+ #[cfg(test)]
+ mod tests {
+     use super::{Session, TokenMind};
+@@ -302,5 +325,14 @@ mod tests {
+         assert_eq!(mind.header().as_deref(), Some("Bearer zs1.x.y"));
+         mind.forget();
+         assert!(!mind.live(0.0));
++        assert_eq!(mind.header(), None, "nothing is sent after a forget");
++    }
++
++    #[test]
++    fn a_mind_starts_empty_and_defaults_to_empty() {
++        let explicit = TokenMind::new();
++        let derived = TokenMind::default();
++        assert_eq!(explicit.live(f64::MAX), derived.live(f64::MAX));
++        assert!(!derived.live(0.0));
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 9fb0080..8afa6fc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -34,6 +34,8 @@ pub mod picker;
+ pub mod geo;
+ pub mod group_admin;
+ pub mod i18n;
++#[cfg(target_family = "wasm")]
++pub mod identity;
+ pub mod image_cache;
+ pub mod image_preview;
+ pub mod lottie;
+@@ -48,6 +50,7 @@ pub mod nav;
+ pub mod new_group;
+ pub mod notify;
+ pub mod opener;
++pub mod pairing;
+ pub mod paths;
+ pub mod privacy;
+ pub mod proxy;
+@@ -71,6 +74,4 @@ pub mod video_rate;
+ pub mod voice;
+ pub mod wallpaper;
+ #[cfg(target_family = "wasm")]
+-pub mod identity;
+-#[cfg(target_family = "wasm")]
+ pub mod wasm_support;
+diff --git a/src/model.rs b/src/model.rs
+index 3c1c932..9dcea59 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -3409,6 +3409,8 @@ pub enum Action {
+     /// How long ZapFast may go unused before it locks.
+     SetAutoLock(crate::settings::AutoLock),
+     Reconnect,
++    /// The name this device joins the instance with, changed on the card.
++    PairName(String),
+     /// Sets aside an archive whose key is gone and links again.
+     StartOverArchive,
+     Quit,
+diff --git a/src/pairing.rs b/src/pairing.rs
+new file mode 100644
+index 0000000..56c689f
+--- /dev/null
++++ b/src/pairing.rs
+@@ -0,0 +1,380 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The device pairing state machine: what a fresh profile does before it is
++//! enrolled, and what the owner's approval does to it.
++//!
++//! Pure state and rules; the network calls stay in the backend's web half.
++//! The states and their transitions are the plan's pairing walk:
++//!
++//! * a fresh profile claims once, and if the instance is already claimed it
++//!   waits for the owner's window;
++//! * joining during a window answers a code both screens show;
++//! * the owner's approval lets the session handshake through;
++//! * a revoked device waits for a window again, its local data kept.
++
++/// What the pairing leg is doing, shown as one state.
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(tag = "state", rename_all = "snake_case")]
++pub enum PairingState {
++    /// The instance is not ours to claim: waiting for the owner's window.
++    AwaitingWindow,
++    /// We joined; the code is on both screens, the owner has not linked us.
++    AwaitingApproval { sas: String },
++    /// Enrolled: the session handshake runs and the app starts.
++    Enrolled,
++    /// Another device unlinked us; the card says so and the data stays.
++    Revoked,
++    /// No pairing window opened in time; the card offers to try again.
++    GaveUp,
++    /// The browser could not hold the device identity; the card offers to
++    /// try again, and the reason is in the console.
++    Failed,
++}
++
++impl PairingState {
++    /// The one-line status the card shows, already localized keys: the UI
++    /// maps them through `crate::i18n`.
++    #[must_use]
++    pub fn status_key(&self) -> &'static str {
++        match self {
++            Self::AwaitingWindow => "pairing_awaiting_window",
++            Self::AwaitingApproval { .. } => "pairing_awaiting_approval",
++            Self::Enrolled => "pairing_enrolled",
++            Self::Revoked => "pairing_revoked",
++            Self::GaveUp => "pairing_gave_up",
++            Self::Failed => "pairing_failed",
++        }
++    }
++
++    /// Whether the WhatsApp QR belongs on screen next to this state: only
++    /// an enrolled device ever links to WhatsApp.
++    #[must_use]
++    pub fn shows_qr(&self) -> bool {
++        matches!(self, Self::Enrolled)
++    }
++
++    /// Whether the device may ask to join: the card shows its name field
++    /// while it waits for a window, not once a code is on screen.
++    #[must_use]
++    pub fn takes_name(&self) -> bool {
++        matches!(self, Self::AwaitingWindow | Self::Revoked | Self::GaveUp)
++    }
++
++    /// Whether the card offers to start the walk again.
++    #[must_use]
++    pub fn offers_retry(&self) -> bool {
++        matches!(self, Self::Revoked | Self::GaveUp | Self::Failed)
++    }
++}
++
++/// What one step of the walk learned, driving the state machine.
++#[derive(Clone, Debug, PartialEq)]
++pub enum Step {
++    /// The claim answered the instance was unclaimed: this device is the
++    /// owner, enrolled on the spot.
++    Claimed,
++    /// The claim was refused: the instance has an owner already.
++    AlreadyClaimed,
++    /// A join answered the code to show.
++    Joined { sas: String },
++    /// A join was refused: no window, or the pending list is full, or this
++    /// IP already joined it.
++    JoinRefused,
++    /// The session handshake answered a token and its expiry.
++    Session { token: String, expires_at: f64 },
++    /// An authenticated call answered `404`: the device was unlinked.
++    Revoked,
++    /// The challenge was refused: not enrolled (or spent), so the walk
++    /// stays where it is.
++    ChallengeRefused,
++    /// The join polls ran out: no window opened, and the walk stopped.
++    GaveUp,
++    /// The browser could not hold the device identity; the walk never
++    /// started.
++    Failed,
++}
++
++/// The device name rules: plain text, at most 32 characters.
++#[must_use]
++pub fn trim_device_name(name: &str) -> String {
++    name.chars().take(32).collect()
++}
++
++/// The default device name derived from the user agent: the platform in
++/// parentheses, at most 32 characters.
++#[must_use]
++pub fn name_from_user_agent(agent: &str) -> String {
++    // A short, human-shaped name: the agent's parenthesised platform
++    // details, minus the noise of every version token.
++    let platform = agent
++        .split_once('(')
++        .map_or(agent, |(_, rest)| {
++            rest.split_once(')').map_or(rest, |(inside, _)| inside)
++        })
++        .replace([';', ']', '['], " ");
++    let cleaned: String = platform
++        .split_whitespace()
++        .map(str::trim)
++        .filter(|token| !token.is_empty())
++        .collect::<Vec<_>>()
++        .join(" ");
++    trim_device_name(&cleaned)
++}
++
++/// The name a fresh profile joins with: its platform, read from the
++/// browser's user agent; "This device" when the browser keeps the agent
++/// hidden. The desktop never pairs, and names nothing.
++#[must_use]
++pub fn default_device_name() -> String {
++    #[cfg(target_family = "wasm")]
++    {
++        let derived = crate::wasm_support::user_agent()
++            .map(|agent| name_from_user_agent(&agent))
++            .unwrap_or_default();
++        if derived.is_empty() {
++            "This device".to_owned()
++        } else {
++            derived
++        }
++    }
++    #[cfg(not(target_family = "wasm"))]
++    {
++        String::new()
++    }
++}
++
++/// One enrolled device, as the owner's settings view lists it.
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct RosterDevice {
++    /// The device's public key, base64url.
++    pub id: String,
++    /// The name it chose.
++    pub name: String,
++    /// When it was enrolled, epoch milliseconds.
++    pub at: u64,
++}
++
++/// One pending entry, as the owner's pairing view shows it.
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct PendingEntry {
++    /// The code both screens show.
++    pub sas: String,
++    /// The name the joiner sent.
++    pub name: String,
++    /// When it joined, epoch milliseconds.
++    pub at: u64,
++}
++
++/// How the polls and retries pace themselves.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Pace {
++    /// Seconds between join polls while the card is visible.
++    pub join_poll: u32,
++    /// Seconds between session handshake retries after a join.
++    pub handshake_retry: u32,
++    /// The walk gives up after this many minutes of the card being visible.
++    pub give_up_after_minutes: u32,
++}
++
++/// The plan's paces.
++impl Default for Pace {
++    fn default() -> Self {
++        Self {
++            join_poll: 5,
++            handshake_retry: 3,
++            give_up_after_minutes: 10,
++        }
++    }
++}
++
++impl Pace {
++    /// How many join polls the walk runs before it gives up; the walk and
++    /// the machine count the same way.
++    #[must_use]
++    pub fn join_polls(&self) -> u32 {
++        self.give_up_after_minutes
++            .saturating_mul(60)
++            .saturating_div(self.join_poll.max(1))
++    }
++}
++
++/// The state machine itself: one transition per step outcome.
++#[derive(Debug, Default)]
++pub struct Pairing {
++    state: Option<PairingState>,
++    /// How many join polls ran; the walk gives up at the cap.
++    polls: u32,
++}
++
++impl Pairing {
++    /// A fresh machine: nothing known about the instance yet.
++    #[must_use]
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// The state the card shows, if any has been reached.
++    #[must_use]
++    pub fn state(&self) -> Option<&PairingState> {
++        self.state.as_ref()
++    }
++
++    /// One step: returns the state after it, and whether the walk should
++    /// keep polling.
++    ///
++    /// The claim only runs once; a refusal means the instance has an
++    /// owner, and the walk moves to waiting for a window.
++    pub fn step(&mut self, step: Step) -> PairingState {
++        match step {
++            Step::Claimed => {
++                self.state = Some(PairingState::Enrolled);
++            }
++            Step::AlreadyClaimed => {
++                self.state = Some(PairingState::AwaitingWindow);
++            }
++            Step::Joined { sas } => {
++                self.state = Some(PairingState::AwaitingApproval { sas });
++            }
++            Step::JoinRefused => {
++                self.state = Some(self.state.clone().unwrap_or(PairingState::AwaitingWindow));
++            }
++            Step::Session { .. } => {
++                // The token itself is held by the web half; the machine
++                // only notes that the device is live.
++                self.state = Some(PairingState::Enrolled);
++            }
++            Step::Revoked => {
++                self.state = Some(PairingState::Revoked);
++            }
++            Step::ChallengeRefused => {
++                self.state = Some(self.state.clone().unwrap_or(PairingState::AwaitingWindow));
++            }
++            Step::GaveUp => {
++                // Only a waiting device gives up: an approval that already
++                // landed is never undone by the clock.
++                if !matches!(self.state, Some(PairingState::Enrolled)) {
++                    self.state = Some(PairingState::GaveUp);
++                }
++            }
++            Step::Failed => {
++                self.state = Some(PairingState::Failed);
++            }
++        }
++        self.state.clone().unwrap_or(PairingState::AwaitingWindow)
++    }
++
++    /// A join poll happened; `false` when the walk should give up.
++    pub fn poll(&mut self, pace: &Pace) -> bool {
++        self.polls = self.polls.saturating_add(1);
++        self.polls <= pace.join_polls()
++    }
++}
++
++/// The web half of the walk: the calls to the instance and their pacing.
++#[cfg(target_family = "wasm")]
++pub mod web;
++
++#[cfg(test)]
++mod tests {
++    use super::{Pace, Pairing, PairingState, Step, name_from_user_agent, trim_device_name};
++
++    #[test]
++    fn a_claim_enrolls_on_the_spot() {
++        let mut pairing = Pairing::new();
++        assert_eq!(pairing.state(), None);
++        assert_eq!(pairing.step(Step::Claimed), PairingState::Enrolled);
++        assert!(pairing.state().unwrap().shows_qr());
++    }
++
++    #[test]
++    fn a_refused_claim_waits_for_the_window() {
++        let mut pairing = Pairing::new();
++        assert_eq!(
++            pairing.step(Step::AlreadyClaimed),
++            PairingState::AwaitingWindow
++        );
++        assert!(!pairing.state().unwrap().shows_qr());
++        // A refused join keeps waiting.
++        assert_eq!(
++            pairing.step(Step::JoinRefused),
++            PairingState::AwaitingWindow
++        );
++    }
++
++    #[test]
++    fn a_join_shows_the_code_until_the_owner_links() {
++        let mut pairing = Pairing::new();
++        pairing.step(Step::AlreadyClaimed);
++        let state = pairing.step(Step::Joined {
++            sas: "1234-5678".into(),
++        });
++        assert_eq!(
++            state,
++            PairingState::AwaitingApproval {
++                sas: "1234-5678".into()
++            }
++        );
++        assert!(!pairing.state().unwrap().shows_qr());
++        // The handshake answers a token: enrolled, the QR comes back.
++        assert_eq!(
++            pairing.step(Step::Session {
++                token: "zs1.x.y".into(),
++                expires_at: 1.0
++            }),
++            PairingState::Enrolled
++        );
++    }
++
++    #[test]
++    fn a_revoked_device_keeps_its_data_but_not_the_qr() {
++        let mut pairing = Pairing::new();
++        pairing.step(Step::Claimed);
++        assert_eq!(pairing.step(Step::Revoked), PairingState::Revoked);
++        assert!(!pairing.state().unwrap().shows_qr());
++        assert_eq!(pairing.state().unwrap().status_key(), "pairing_revoked");
++    }
++
++    #[test]
++    fn the_walk_gives_up_after_ten_minutes_of_polls() {
++        let mut pairing = Pairing::new();
++        pairing.step(Step::AlreadyClaimed);
++        let pace = Pace::default();
++        // 10 minutes at one poll per 5 seconds: 120 polls, the 121st gives up.
++        let mut alive = true;
++        let mut count = 0;
++        while alive {
++            alive = pairing.poll(&pace);
++            count += 1;
++        }
++        assert_eq!(count, 121, "120 polls run, the 121st answer ends the walk");
++        // Giving up waits for nothing: a code on screen does not outlive it,
++        // but an approval that landed does.
++        let mut pairing = Pairing::new();
++        pairing.step(Step::Joined {
++            sas: "1234-5678".into(),
++        });
++        assert_eq!(pairing.step(Step::GaveUp), PairingState::GaveUp);
++        assert!(pairing.state().unwrap().offers_retry());
++        let mut pairing = Pairing::new();
++        pairing.step(Step::Claimed);
++        assert_eq!(pairing.step(Step::GaveUp), PairingState::Enrolled);
++        // A failed identity keeps the retry and drops the name field.
++        let mut pairing = Pairing::new();
++        let failed = pairing.step(Step::Failed);
++        assert_eq!(failed.status_key(), "pairing_failed");
++        assert!(failed.offers_retry());
++        assert!(!failed.takes_name());
++    }
++
++    #[test]
++    fn a_user_agent_name_is_short_and_clean() {
++        let agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0";
++        assert_eq!(name_from_user_agent(agent), "Windows NT 10.0 Win64 x64");
++        assert!(name_from_user_agent(agent).len() <= 32);
++        assert_eq!(name_from_user_agent("no-parens-at-all"), "no-parens-at-all");
++        let long = "x".repeat(80);
++        assert_eq!(trim_device_name(&long).len(), 32);
++    }
++}
+diff --git a/src/pairing/web.rs b/src/pairing/web.rs
+new file mode 100644
+index 0000000..b1eb8c5
+--- /dev/null
++++ b/src/pairing/web.rs
+@@ -0,0 +1,380 @@
++// SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com>
++//
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//! The web half of the pairing walk: the calls to the instance and their
++//! pacing, each outcome fed to the state machine and reported to the
++//! backend loop.
++//!
++//! The walk is one task per run. It loads the profile's identity, tries
++//! the session handshake, and from there either keeps the token renewed
++//! (an enrolled device), or claims the instance once, or waits for the
++//! owner's window with a join every few seconds. The loop stops it by its
++//! switch when a new walk replaces it, and reads its states from the
++//! channel.
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++
++use base64::Engine as _;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use serde_json::json;
++
++use super::{Pace, Pairing, PairingState, Step, trim_device_name};
++use crate::identity::{self, Loaded, Session};
++use crate::wasm_support;
++
++/// The text the instance verifies after the device id and the nonce; the
++/// protocol's constant.
++const SESSION_SIGN_TEXT: &str = "zapfast-session-v1";
++
++/// Seconds between attempts while the instance cannot be reached.
++const OFFLINE_SECONDS: u32 = 3;
++
++/// The walk's clock: one tick per second, the joins and the handshakes
++/// counted in ticks.
++const TICK_SECONDS: u32 = 1;
++
++/// The device name the walk joins with, shared with the loop so the card
++/// can change it while the walk waits for a window.
++#[derive(Clone, Default)]
++pub struct DeviceName(Rc<RefCell<String>>);
++
++impl DeviceName {
++    /// A name the walk and the loop share.
++    #[must_use]
++    pub fn new(name: String) -> Self {
++        Self(Rc::new(RefCell::new(trim_device_name(&name))))
++    }
++
++    /// The name the next join sends.
++    #[must_use]
++    pub fn get(&self) -> String {
++        self.0.borrow().clone()
++    }
++
++    /// Changes the name; the next join sends it.
++    pub fn set(&self, name: &str) {
++        *self.0.borrow_mut() = trim_device_name(name);
++    }
++}
++
++/// The loop's switch to end a walk; the walk checks it between calls.
++#[derive(Clone, Default)]
++pub struct Stop(Rc<Cell<bool>>);
++
++impl Stop {
++    /// A switch not yet thrown.
++    #[must_use]
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Ends the walk that holds this switch.
++    pub fn stop(&self) {
++        self.0.set(true);
++    }
++
++    /// Whether the walk was told to end.
++    #[must_use]
++    pub fn stopped(&self) -> bool {
++        self.0.get()
++    }
++}
++
++/// What one handshake attempt learned.
++enum Handshake {
++    /// A token is held.
++    Live,
++    /// The instance refused the device: not enrolled, or unlinked.
++    Refused,
++    /// Nothing answered; the attempt counts for nothing.
++    Offline,
++}
++
++/// What an anonymous instance call answered.
++enum Answer {
++    /// The `200` body.
++    Body(serde_json::Value),
++    /// The `404` every refusal answers.
++    Refused,
++    /// Nothing, or something else.
++    Unreachable,
++}
++
++/// One walk from the profile's identity to a live session, or to the
++/// states that end it.
++pub struct Walk {
++    name: DeviceName,
++    /// The device was enrolled before (a token was held, or WhatsApp was
++    /// linked): a refusal after a taken claim is then a revoke, not a
++    /// fresh device.
++    known: bool,
++    pace: Pace,
++    pairing: Pairing,
++    stop: Stop,
++    steps: tokio::sync::mpsc::UnboundedSender<PairingState>,
++}
++
++impl Walk {
++    /// A walk reporting its states to `steps` until `stop` is thrown.
++    #[must_use]
++    pub fn new(
++        name: DeviceName,
++        known: bool,
++        steps: tokio::sync::mpsc::UnboundedSender<PairingState>,
++        stop: Stop,
++    ) -> Self {
++        Self {
++            name,
++            known,
++            pace: Pace::default(),
++            pairing: Pairing::new(),
++            stop,
++            steps,
++        }
++    }
++
++    /// Runs the walk to its end: a revoke, a give-up, a failure, or the
++    /// stop switch.
++    pub async fn run(mut self) {
++        let identity = match identity::load_or_create().await {
++            Ok(identity) => identity,
++            Err(error) => {
++                log::error!("Could not hold the device identity: {error}");
++                self.apply(Step::Failed);
++                return;
++            }
++        };
++        // A device enrolled earlier starts at once.
++        match self.handshake_until_settled(&identity).await {
++            Handshake::Live => {
++                self.serve(&identity).await;
++                return;
++            }
++            Handshake::Offline => return,
++            Handshake::Refused => wasm_support::forget_session(),
++        }
++        // The claim decides between the owner, a device that was unlinked,
++        // and a fresh device; it runs once.
++        let mut owner = false;
++        loop {
++            if self.stop.stopped() {
++                return;
++            }
++            match self.claim(&identity).await {
++                Answer::Body(_) => {
++                    owner = true;
++                    self.apply(Step::Claimed);
++                    break;
++                }
++                Answer::Refused => {
++                    self.apply(Step::AlreadyClaimed);
++                    break;
++                }
++                Answer::Unreachable => self.pause().await,
++            }
++        }
++        if owner {
++            // The roster takes a moment to reach the door; the handshake
++            // goes through once it does.
++            while !self.stop.stopped() {
++                if matches!(self.handshake(&identity).await, Handshake::Live) {
++                    self.serve(&identity).await;
++                    return;
++                }
++                self.pause().await;
++            }
++            return;
++        }
++        if self.known {
++            self.apply(Step::Revoked);
++            return;
++        }
++        self.join_walk(&identity).await;
++    }
++
++    /// Keeps a live session renewed until the instance revokes the device
++    /// or the loop stops the walk.
++    async fn serve(&mut self, identity: &Loaded) {
++        loop {
++            if self.stop.stopped() {
++                return;
++            }
++            sleep(TICK_SECONDS).await;
++            if wasm_support::session_header(js_sys::Date::now()).is_some() {
++                continue;
++            }
++            match self.handshake(identity).await {
++                Handshake::Live => {}
++                Handshake::Refused => {
++                    wasm_support::forget_session();
++                    self.apply(Step::Revoked);
++                    return;
++                }
++                Handshake::Offline => self.pause().await,
++            }
++        }
++    }
++
++    /// Waits for the owner's window and approval: a join every few seconds
++    /// while the card is visible, and the handshake between joins once a
++    /// join succeeded.
++    async fn join_walk(&mut self, identity: &Loaded) {
++        let mut tick: u32 = 0;
++        let mut joined = false;
++        loop {
++            if self.stop.stopped() {
++                return;
++            }
++            if tick.is_multiple_of(self.pace.join_poll) {
++                match self.join(identity).await {
++                    // Nothing answered: the poll is not spent.
++                    Answer::Unreachable => {}
++                    Answer::Refused => {
++                        self.apply(Step::JoinRefused);
++                        if self.spent() {
++                            return;
++                        }
++                    }
++                    Answer::Body(answer) => {
++                        if let Some(sas) = text(&answer, "sas") {
++                            joined = true;
++                            self.apply(Step::Joined { sas });
++                            if self.spent() {
++                                return;
++                            }
++                        }
++                    }
++                }
++            }
++            if joined
++                && tick.is_multiple_of(self.pace.handshake_retry)
++                && matches!(self.handshake(identity).await, Handshake::Live)
++            {
++                self.serve(identity).await;
++                return;
++            }
++            tick = tick.wrapping_add(1);
++            sleep(TICK_SECONDS).await;
++        }
++    }
++
++    /// The handshake until the instance answers something.
++    async fn handshake_until_settled(&mut self, identity: &Loaded) -> Handshake {
++        loop {
++            match self.handshake(identity).await {
++                Handshake::Offline if !self.stop.stopped() => self.pause().await,
++                settled => return settled,
++            }
++        }
++    }
++
++    /// The challenge, the signature, the token: the instance's nonce signed
++    /// with the profile's key buys a session token, which is held from here.
++    async fn handshake(&mut self, identity: &Loaded) -> Handshake {
++        let device = &identity.identity.public;
++        let challenge = match call("/api/session/challenge", &json!({ "device": device })).await {
++            Answer::Body(challenge) => challenge,
++            Answer::Refused => return Handshake::Refused,
++            Answer::Unreachable => return Handshake::Offline,
++        };
++        let Some(nonce) = text(&challenge, "nonce") else {
++            return Handshake::Offline;
++        };
++        let signed = format!("{SESSION_SIGN_TEXT}.{device}.{nonce}");
++        let Ok(signature) = identity.sign(&signed).await else {
++            return Handshake::Offline;
++        };
++        let shown = json!({
++            "device": device,
++            "nonce": nonce,
++            "sig": URL_SAFE_NO_PAD.encode(signature),
++        });
++        let session = match call("/api/session", &shown).await {
++            Answer::Body(session) => session,
++            Answer::Refused => return Handshake::Refused,
++            Answer::Unreachable => return Handshake::Offline,
++        };
++        let (Some(token), Some(exp)) = (
++            text(&session, "token"),
++            session.get("exp").and_then(serde_json::Value::as_f64),
++        ) else {
++            return Handshake::Offline;
++        };
++        wasm_support::hold_session(Session {
++            token: token.clone(),
++            expires_at: exp,
++        });
++        self.apply(Step::Session {
++            token,
++            expires_at: exp,
++        });
++        Handshake::Live
++    }
++
++    /// The one claim: the first device on an instance enrolls itself.
++    async fn claim(&self, identity: &Loaded) -> Answer {
++        call("/api/claim", &json!({ "pub": identity.identity.public })).await
++    }
++
++    /// One join during a window: the code both screens show.
++    async fn join(&self, identity: &Loaded) -> Answer {
++        call(
++            "/api/join",
++            &json!({
++                "pub": identity.identity.public,
++                "name": self.name.get(),
++            }),
++        )
++        .await
++    }
++
++    /// Feeds one outcome to the machine and reports the state it lands on.
++    fn apply(&mut self, step: Step) {
++        let state = self.pairing.step(step);
++        log::info!("Pairing state is {state:?}");
++        let _ = self.steps.send(state);
++    }
++
++    /// One join poll spent; `true` when it was the last, and the walk
++    /// gave up.
++    fn spent(&mut self) -> bool {
++        if self.pairing.poll(&self.pace) {
++            return false;
++        }
++        self.apply(Step::GaveUp);
++        true
++    }
++
++    /// The pause between attempts while nothing answers.
++    async fn pause(&self) {
++        sleep(OFFLINE_SECONDS).await;
++    }
++}
++
++/// Posts `body` to an anonymous instance route and sorts the answer.
++async fn call(route: &str, body: &serde_json::Value) -> Answer {
++    match wasm_support::post_json(route, body, false).await {
++        Ok(Some(answer)) => Answer::Body(answer),
++        Ok(None) => Answer::Refused,
++        Err(error) => {
++            log::info!("{route}: {error}");
++            Answer::Unreachable
++        }
++    }
++}
++
++/// One string field of an answer.
++fn text(answer: &serde_json::Value, field: &str) -> Option<String> {
++    answer
++        .get(field)?
++        .as_str()
++        .filter(|value| !value.is_empty())
++        .map(str::to_owned)
++}
++
++/// `seconds` on the browser's clocks, on either scope.
++async fn sleep(seconds: u32) {
++    gloo_timers::future::TimeoutFuture::new(seconds * 1_000).await;
++}
+diff --git a/src/transport/web.rs b/src/transport/web.rs
+index e5478fe..fe5fe79 100644
+--- a/src/transport/web.rs
++++ b/src/transport/web.rs
+@@ -63,28 +63,10 @@ impl TransportFactory for WebTransportFactory {
+ /// token or a refused answer dials without one, which the door refuses at
+ /// the upgrade and the reconnect loop retries after a re-handshake.
+ async fn relay_ticket() -> Option<String> {
+-    let header = crate::wasm_support::session_header(js_sys::Date::now())?;
+-    let origin = crate::wasm_support::scope_origin().ok()?;
+-    let init = web_sys::RequestInit::new();
+-    init.set_method("POST");
+-    let promise = web_sys::window().map_or_else(
+-        || {
+-            crate::wasm_support::worker_scope().ok().map(|scope| {
+-                scope.fetch_with_str_and_init(&format!("{origin}/api/ws-ticket"), &init)
+-            })
+-        },
+-        |window| Some(window.fetch_with_str_and_init(&format!("{origin}/api/ws-ticket"), &init)),
+-    )?;
+-    let answer = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
+-    let answer = answer.dyn_into::<web_sys::Response>().ok()?;
+-    if answer.status() != 200 {
+-        return None;
+-    }
+-    let text = answer.text().ok()?;
+-    let text = wasm_bindgen_futures::JsFuture::from(text).await.ok()?;
+-    let text = js_sys::JsString::from(text).as_string()?;
+-    let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+-    let ticket = parsed.as_ref()?.get("ticket")?.as_str()?;
++    let answer = crate::wasm_support::post_json("/api/ws-ticket", &serde_json::json!({}), true)
++        .await
++        .ok()??;
++    let ticket = answer.get("ticket")?.as_str()?;
+     Some(ticket.to_owned())
+ }
+ 
+diff --git a/src/ui/login.rs b/src/ui/login.rs
+index 0148279..3935a62 100644
+--- a/src/ui/login.rs
++++ b/src/ui/login.rs
+@@ -98,13 +98,19 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
+             &crate::i18n::gettext(locale, "Linked. Waiting for your chats…"),
+         )
+     };
++    // The pairing walk's state, when it keeps the WhatsApp QR off the
++    // card: a device that is not enrolled in the instance has no QR to show.
++    let pairing = app.pairing_state.clone().filter(|state| !state.shows_qr());
+     match app.link.clone() {
+         LinkStatus::Starting | LinkStatus::Connecting => connecting(ui),
+         // The browser keeps this card until the phone confirms a session
+         // (`Account::is_linked`), so a drop seen here ends none: the library
+         // is still working on the link.
+         #[cfg(target_family = "wasm")]
+-        LinkStatus::Disconnected { .. } => connecting(ui),
++        LinkStatus::Disconnected { .. } => match &pairing {
++            Some(state) => pairing_view(app, ui, state),
++            None => connecting(ui),
++        },
+         #[cfg(not(target_family = "wasm"))]
+         LinkStatus::Connected | LinkStatus::Disconnected { .. } => linked(ui),
+         #[cfg(target_family = "wasm")]
+@@ -169,7 +175,9 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
+             pair_code,
+             pairing_phone,
+         } => {
+-            if let Some(code) = pair_code {
++            if let Some(state) = &pairing {
++                pairing_view(app, ui, state);
++            } else if let Some(code) = pair_code {
+                 pair_code_view(app, ui, &code, pairing_phone.as_deref());
+             } else if let Some(phone) = pairing_phone {
+                 let requesting = crate::i18n::gettext(locale, "Requesting a code for +{phone}…")
+@@ -213,6 +221,99 @@ pub(super) fn busy(ui: &mut egui::Ui, color: egui::Color32, label: &str) {
+     });
+ }
+ 
++/// The pairing card: the walk's state in a line, the code in large digits
++/// while the owner decides, and the name the device joins with while it
++/// waits for a window.
++fn pairing_view(app: &mut App, ui: &mut egui::Ui, state: &crate::pairing::PairingState) {
++    use crate::pairing::PairingState;
++
++    let palette = app.palette;
++    let locale = app.locale;
++    theme::text(
++        ui,
++        crate::i18n::gettext(locale, "Link this device"),
++        theme::semibold(16.0),
++        palette.text,
++    );
++    let status = match state {
++        PairingState::AwaitingWindow => crate::i18n::gettext(
++            locale,
++            "On a device that is already linked, open Settings, Devices, and Link a device.",
++        ),
++        PairingState::AwaitingApproval { .. } => crate::i18n::gettext(
++            locale,
++            "Check that this code matches the one on your linked device, then press Link there.",
++        ),
++        PairingState::Enrolled => std::borrow::Cow::Borrowed(""),
++        PairingState::Revoked => crate::i18n::gettext(
++            locale,
++            "This device was unlinked from another device. Your chats stay here.",
++        ),
++        PairingState::GaveUp => crate::i18n::gettext(locale, "No window opened in time."),
++        PairingState::Failed => {
++            crate::i18n::gettext(locale, "This browser could not keep a device identity.")
++        }
++    };
++    if !status.is_empty() {
++        theme::paragraph(ui, status, theme::regular(13.5), palette.secondary);
++    }
++    if let PairingState::AwaitingApproval { sas } = state {
++        ui.add_space(8.0);
++        Frame::new()
++            .fill(palette.surface)
++            .corner_radius(CornerRadius::same(theme::RADIUS))
++            .inner_margin(Margin::symmetric(22, 12))
++            .show(ui, |ui| {
++                theme::text(ui, sas, theme::bold(30.0), palette.text);
++            });
++        ui.add_space(4.0);
++    }
++    if state.takes_name() {
++        ui.add_space(8.0);
++        theme::text(
++            ui,
++            crate::i18n::gettext(locale, "Device name"),
++            theme::medium(13.0),
++            palette.secondary,
++        );
++        let id = egui::Id::new("pair-device-name");
++        let field = Frame::new()
++            .fill(palette.surface)
++            .corner_radius(CornerRadius::same(theme::RADIUS))
++            .inner_margin(Margin::symmetric(12, 8))
++            .show(ui, |ui| {
++                ui.add(
++                    egui::TextEdit::singleline(&mut app.device_name)
++                        .id(id)
++                        .font(theme::regular(15.0))
++                        .text_color(palette.text)
++                        .frame(egui::Frame::NONE)
++                        .desired_width(f32::INFINITY),
++                )
++            });
++        theme::focus_outline(ui, id, field.response.rect, f32::from(theme::RADIUS));
++        if field.response.changed() {
++            app.actions.push(Action::PairName(app.device_name.clone()));
++        }
++    }
++    if state.offers_retry() {
++        ui.add_space(8.0);
++        ui.horizontal(|ui| {
++            ui.add_space((ui.available_width() - 120.0).max(0.0) / 2.0);
++            if theme::pill_button(
++                ui,
++                &palette,
++                &crate::i18n::gettext(locale, "Try again"),
++                true,
++            )
++            .clicked()
++            {
++                app.actions.push(Action::Reconnect);
++            }
++        });
++    }
++}
++
+ fn qr_view(app: &mut App, ui: &mut egui::Ui, code: &str) {
+     let palette = app.palette;
+     let locale = app.locale;
+diff --git a/src/wasm_support.rs b/src/wasm_support.rs
+index f9c6c8d..c97e835 100644
+--- a/src/wasm_support.rs
++++ b/src/wasm_support.rs
+@@ -13,33 +13,27 @@ use std::sync::Mutex;
+ use std::sync::MutexGuard;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-/// The session token the proxy call carries, set by the login leg once the
+-/// handshake answers; empty until then.
+-static SESSION_HEADER: Mutex<Option<(String, f64)>> = Mutex::new(None);
+-
+-/// Remembers the token the instance answered the handshake with, and when it
+-/// expires; the caller renews sixty seconds before.
+-pub fn hold_session(token: String, expires_at: f64) {
+-    *SESSION_HEADER
+-        .lock()
+-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((token, expires_at));
++use crate::identity::{Session, TokenMind};
++
++/// The session token the instance answered the handshake with, in memory
++/// only; nothing is held until the device is enrolled.
++static SESSION: Mutex<TokenMind> = Mutex::new(TokenMind::new());
++
++/// Remembers the token the instance answered the handshake with.
++pub fn hold_session(session: Session) {
++    lock(&SESSION).hold(session);
+ }
+ 
+ /// Forgets the token: a 404 means the device was unlinked.
+ pub fn forget_session() {
+-    *SESSION_HEADER
+-        .lock()
+-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
++    lock(&SESSION).forget();
+ }
+ 
+-/// The header value, when a live token is held.
++/// The header value, when a live token is held: one with more than a
++/// minute left, so a call made now finishes before it lapses.
+ pub fn session_header(now_ms: f64) -> Option<String> {
+-    SESSION_HEADER
+-        .lock()
+-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+-        .as_ref()
+-        .filter(|(_, expires_at)| *expires_at > now_ms + 60_000.0)
+-        .map(|(token, _)| format!("Bearer {token}"))
++    let mind = lock(&SESSION);
++    mind.live(now_ms).then(|| mind.header()).flatten()
+ }
+ use std::task::{Context, Poll};
+ 
+@@ -279,7 +273,9 @@ pub fn scope_origin() -> Result<String, anyhow::Error> {
+ }
+ 
+ /// Fetches through whichever scope this runs in.
+-async fn fetch_through_scope(request: &web_sys::Request) -> anyhow::Result<web_sys::Response> {
++pub(crate) async fn fetch_through_scope(
++    request: &web_sys::Request,
++) -> anyhow::Result<web_sys::Response> {
+     let promise = if let Some(window) = web_sys::window() {
+         window.fetch_with_request(request)
+     } else {
+@@ -312,3 +308,50 @@ async fn read_body(response: &web_sys::Response) -> Vec<u8> {
+         Err(_) => Vec::new(),
+     }
+ }
++
++/// Posts JSON to an instance route, with the session token when `auth`
++/// asks for it. `Some` is the body of the `200` answer, `None` is the
++/// `404` every refusal answers, and anything else is an error: the
++/// instance answers `200` or `404` and nothing in between.
++pub(crate) async fn post_json(
++    path: &str,
++    body: &serde_json::Value,
++    auth: bool,
++) -> anyhow::Result<Option<serde_json::Value>> {
++    let init = web_sys::RequestInit::new();
++    init.set_method("POST");
++    init.set_body(&js_sys::Uint8Array::from(
++        serde_json::to_vec(body)
++            .map_err(|error| anyhow::anyhow!("could not encode the request: {error}"))?
++            .as_slice(),
++    ));
++    let url = format!("{}{path}", scope_origin()?);
++    let request = web_sys::Request::new_with_str_and_init(&url, &init)
++        .map_err(|error| anyhow::anyhow!("could not build the request: {error:?}"))?;
++    let _ = request.headers().set("content-type", "application/json");
++    if auth {
++        let header = session_header(js_sys::Date::now())
++            .ok_or_else(|| anyhow::anyhow!("no live session token to send"))?;
++        let _ = request.headers().set("authorization", &header);
++    }
++    let answer = fetch_through_scope(&request).await?;
++    if answer.status() == 404 {
++        return Ok(None);
++    }
++    if answer.status() != 200 {
++        return Err(anyhow::anyhow!("{path} answered {}", answer.status()));
++    }
++    let text = read_body(&answer).await;
++    serde_json::from_slice(&text)
++        .map(Some)
++        .map_err(|error| anyhow::anyhow!("{path} answered what it should not: {error}"))
++}
++
++/// The browser's user agent, on either scope; the default device name is
++/// derived from it.
++pub fn user_agent() -> Option<String> {
++    if let Some(window) = web_sys::window() {
++        return window.navigator().user_agent().ok();
++    }
++    worker_scope().ok()?.navigator().user_agent().ok()
++}
+-- 
+2.47.3
+
