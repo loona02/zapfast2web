@@ -216,13 +216,22 @@ impl Registry {
         before != self.pending.len()
     }
 
-    /// Rejects every pending entry.
+    /// Rejects every pending entry and closes the window: the owner
+    /// asked for quiet, and a join arriving right after would reopen the
+    /// question.
     pub fn reject_all(&mut self) {
         self.pending.clear();
+        self.window_until = 0;
+        self.window_secret = fresh_secret();
     }
 
-    /// Revokes an enrolled device by id.
+    /// Revokes an enrolled device by id. The last one stays: with an empty
+    /// roster nothing would be left to approve a newcomer, and the
+    /// instance could never be opened again.
     pub fn revoke(&mut self, id: &str) -> bool {
+        if self.devices.len() <= 1 {
+            return false;
+        }
         let before = self.devices.len();
         self.devices.retain(|device| device.id != id);
         before != self.devices.len()
@@ -534,6 +543,55 @@ mod tests {
         assert!(registry.reject(&two));
         registry.reject_all();
         assert!(registry.pending().is_empty());
+    }
+
+    #[test]
+    fn the_last_device_stays_in_the_roster() {
+        let mut registry = Registry::from_devices(vec![super::Device {
+            id: key(1),
+            name: "only".into(),
+            at: 0,
+        }]);
+        assert!(!registry.revoke(&key(1)), "the last device stays");
+        assert!(registry.enrolls(&key(1)));
+        assert_eq!(registry.devices().len(), 1);
+    }
+
+    #[test]
+    fn revoking_an_unknown_device_changes_nothing() {
+        let mut registry = Registry::from_devices(vec![
+            super::Device {
+                id: key(1),
+                name: "first".into(),
+                at: 0,
+            },
+            super::Device {
+                id: key(2),
+                name: "second".into(),
+                at: 0,
+            },
+        ]);
+        assert!(!registry.revoke(&key(3)));
+        assert_eq!(registry.devices().len(), 2);
+    }
+
+    #[test]
+    fn rejecting_every_entry_closes_the_window() {
+        let mut registry = Registry::from_devices(vec![super::Device {
+            id: key(1),
+            name: "only".into(),
+            at: 0,
+        }]);
+        let now = now_ms();
+        assert!(registry.invite(now));
+        assert!(registry.window_open(now));
+        registry.reject_all();
+        assert!(
+            !registry.window_open(now),
+            "the window closes with the entries"
+        );
+        assert_eq!(registry.window_until, 0);
+        assert!(registry.pending.is_empty());
     }
 
     #[test]

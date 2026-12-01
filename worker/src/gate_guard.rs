@@ -311,7 +311,8 @@ impl Guard {
     }
 
     /// `POST /api/devices/revoke`: the owner removes an enrolled device. The
-    /// roster change is stored.
+    /// roster change is stored. The last device stays, and the answer is
+    /// the refusal: the settings view says why.
     pub async fn revoke(&self, state: &State, mut req: Request) -> Result<Response> {
         if self.opened(&req).is_none() {
             REFUSED_TOKEN.log(
@@ -329,12 +330,17 @@ impl Guard {
             );
             return refused();
         };
-        let revoked = self.registry.borrow_mut().revoke(&id);
-        if revoked {
-            let roster = self.registry.borrow().devices().to_vec();
-            persist(state, "gate_devices", &roster).await?;
+        if !self.registry.borrow_mut().revoke(&id) {
+            REFUSED_TOKEN.log(
+                Level::Warn,
+                "gate",
+                "Refused a revoke, the roster keeps that device",
+            );
+            return refused();
         }
-        Response::from_json(&serde_json::json!({ "ok": revoked }))
+        let roster = self.registry.borrow().devices().to_vec();
+        persist(state, "gate_devices", &roster).await?;
+        Response::from_json(&serde_json::json!({ "ok": true }))
     }
 
     /// `GET /api/devices`: the owner's view of the roster and the window.
