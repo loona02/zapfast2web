@@ -1,0 +1,24 @@
+/* SPDX-FileCopyrightText: 2026 Loona Buckzø <moonlighthowling666@duck.com> */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #111b21;
+  overflow: hidden;
+}
+
+#zapfast-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Start failure reported by boot.js */
+.boot-error {
+  color: #e9edef;
+  font: 16px sans-serif;
+  padding: 2em;
+}
